@@ -826,6 +826,8 @@ QLabel#sigMeta { font-size: 11px; color: @text3; }
 
 QFrame#menuItem { background: transparent; border-radius: 4px; }
 QFrame#menuItem:hover { background: rgba(142,68,173,110); }
+QFrame#menuItem[selected="true"] { background: rgba(142,68,173,55); }
+QLabel#menuHeader { color: @text3; font-size: 11px; font-weight: 600; padding: 4px 8px 6px 8px; }
 QLabel#menuTitle { font-size: 12px; }
 QLabel#menuSample { font-size: 11px; color: @text3; }
 
@@ -1076,21 +1078,8 @@ def format_cell(value):
     return str(value).strip()
 
 
-def read_sheet(path):
-    """Read the first sheet: (headers, rows), every cell already turned into display text."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".xlsx", ".xlsm", ".xls"):
-        df = pd.read_excel(path)
-    else:
-        df, error = None, None
-        for encoding in ("utf-8-sig", "cp1256", "latin-1"):
-            try:
-                df = pd.read_csv(path, encoding=encoding, dtype=str, keep_default_na=False)
-                break
-            except UnicodeDecodeError as exc:
-                error = exc
-        if df is None:
-            raise error or ValueError("Couldn't read this CSV file")
+def _frame_to_table(df):
+    """A pandas frame as (headers, rows), every cell already turned into display text."""
     headers, seen = [], set()
     for i, col in enumerate(df.columns):
         name = str(col).strip()
@@ -1102,6 +1091,42 @@ def read_sheet(path):
         headers.append(name)
     rows = [[format_cell(v) for v in row] for row in df.itertuples(index=False, name=None)]
     return headers, rows
+
+
+def _read_csv(path):
+    df, error = None, None
+    for encoding in ("utf-8-sig", "cp1256", "latin-1"):
+        try:
+            df = pd.read_csv(path, encoding=encoding, dtype=str, keep_default_na=False)
+            break
+        except UnicodeDecodeError as exc:
+            error = exc
+    if df is None:
+        raise error or ValueError("Couldn't read this CSV file")
+    return df
+
+
+def is_excel(path):
+    return os.path.splitext(path)[1].lower() in (".xlsx", ".xlsm", ".xls")
+
+
+def read_sheet(path, sheet=None):
+    """Read one sheet (the named one, else the first): (headers, rows) as display text."""
+    if not is_excel(path):
+        return _frame_to_table(_read_csv(path))
+    if sheet:
+        try:
+            return _frame_to_table(pd.read_excel(path, sheet_name=sheet))
+        except ValueError:  # that sheet is gone: fall back to the first one
+            pass
+    return _frame_to_table(pd.read_excel(path))
+
+
+def read_workbook(path):
+    """Every sheet, in workbook order: {sheet name: (headers, rows)}. A CSV is one sheet."""
+    if not is_excel(path):
+        return {"CSV": _frame_to_table(_read_csv(path))}
+    return {str(name): _frame_to_table(df) for name, df in pd.read_excel(path, sheet_name=None).items()}
 
 
 def _looks_like_person(value):
@@ -1281,6 +1306,35 @@ def ensure_layer_box(layer, page_width):
     return True
 
 
+TEXT_REF_PX = 200.0
+# Scripts reportlab can't lay out itself (it neither joins letters nor runs right-to-left)
+_COMPLEX_SCRIPT = re.compile("[֐-ࣿऀ-෿฀-໿က-႟ក-៿יִ-﷿ﹰ-﻿]")
+
+
+def build_text_path(family, text):
+    """Text laid out by Qt the way the preview shows it: letters joined, right-to-left where
+    needed, missing letters taken from a fallback font. Returns (outline at TEXT_REF_PX pixels
+    with y going down from the baseline, advance width, ascent, descent)."""
+    font = QFont(family)
+    font.setPixelSize(int(TEXT_REF_PX))
+    font.setKerning(False)  # reportlab doesn't kern, so Latin text matches the PDF exactly
+    font.setHintingPreference(QFont.PreferNoHinting)
+    fm = QFontMetricsF(font)
+    path = QPainterPath()
+    path.addText(0, 0, font, text)
+    path.setFillRule(Qt.WindingFill)
+    return path, fm.horizontalAdvance(text), fm.ascent(), fm.descent()
+
+
+def needs_outline(text, font_name):
+    """True when reportlab can't draw this text with this font: joined or right-to-left scripts
+    (Arabic, Hebrew, Indic, Thai...) or letters the font file doesn't have."""
+    if _COMPLEX_SCRIPT.search(text):
+        return True
+    cmap = getattr(pdfmetrics.getFont(font_name).face, "charToGlyph", None)
+    return bool(cmap) and any(ord(ch) not in cmap for ch in text if not ch.isspace())
+
+
 def text_left_in_box(layer, text_width, page_width):
     """Where the text starts (PDF points from the left) inside the field's box."""
     centre = page_width / 2.0 if layer.get("x") is None else float(layer["x"])
@@ -1316,30 +1370,57 @@ def register_pdf_font(path):
     return name
 
 
-def draw_text_layer(can, layer, text, font_name, page_width):
-    """Draw one text field on a reportlab canvas, matching the on-screen preview."""
+def draw_text_layer(can, layer, text, font_name, page_width, family=None):
+    """Draw one text field on a reportlab canvas, matching the on-screen preview. Latin text is
+    real PDF text; text reportlab can't lay out (Arabic and the like) is drawn as the outlines
+    Qt shapes for the preview."""
     ensure_layer_box(layer, page_width)
     size = float(layer.get("size") or 30)
-    width = pdfmetrics.stringWidth(text, font_name, size)
+    outline = build_text_path(family, text) if family and needs_outline(text, font_name) else None
+    width = outline[1] * size / TEXT_REF_PX if outline else pdfmetrics.stringWidth(text, font_name, size)
     left = text_left_in_box(layer, width, page_width)
     y = float(layer.get("y") or 0)
     r, g, b = hex_to_rgb01(layer.get("color"))
     can.saveState()
     can.setFillColorRGB(r, g, b)
     can.setStrokeColorRGB(r, g, b)
-    can.saveState()
-    can.translate(left, y)
-    if layer.get("italic"):
-        can.transform(1, 0, ITALIC_SLANT, 1, 0, 0)
-    text_obj = can.beginText(0, 0)
-    text_obj.setFont(font_name, size)
     if layer.get("bold"):
         can.setLineWidth(size * BOLD_STROKE)
         can.setLineJoin(1)
-        text_obj.setTextRenderMode(2)  # fill, then stroke the outline
-    text_obj.textOut(text)
-    can.drawText(text_obj)
-    can.restoreState()
+    if outline:
+        k = size / TEXT_REF_PX
+        slant = ITALIC_SLANT if layer.get("italic") else 0.0
+        ref = outline[0]
+
+        def point(e):
+            return left + k * (e.x - slant * e.y), y - k * e.y
+
+        path = can.beginPath()
+        i, count = 0, ref.elementCount()
+        while i < count:
+            e = ref.elementAt(i)
+            if e.type == QPainterPath.ElementType.MoveToElement:
+                path.moveTo(*point(e))
+                i += 1
+            elif e.type == QPainterPath.ElementType.CurveToElement and i + 2 < count:
+                path.curveTo(*point(e), *point(ref.elementAt(i + 1)), *point(ref.elementAt(i + 2)))
+                i += 3
+            else:
+                path.lineTo(*point(e))
+                i += 1
+        can.drawPath(path, stroke=1 if layer.get("bold") else 0, fill=1, fillMode=1)  # non-zero, like fonts
+    else:
+        can.saveState()
+        can.translate(left, y)
+        if layer.get("italic"):
+            can.transform(1, 0, ITALIC_SLANT, 1, 0, 0)
+        text_obj = can.beginText(0, 0)
+        text_obj.setFont(font_name, size)
+        if layer.get("bold"):
+            text_obj.setTextRenderMode(2)  # fill, then stroke the outline
+        text_obj.textOut(text)
+        can.drawText(text_obj)
+        can.restoreState()
     if layer.get("underline"):
         thickness = max(0.5, size * UNDERLINE_THICKNESS)
         can.rect(left, y - size * UNDERLINE_OFFSET - thickness / 2.0, width, thickness, stroke=0, fill=1)
@@ -1395,8 +1476,9 @@ class CertificateGeneratorThread(QThread):
     error_occurred = Signal(str)
 
     def __init__(self, names_file_path, template_pdf_path, output_folder_path, layers,
-                 file_name_column=None, signatures=None):
+                 file_name_column=None, signatures=None, sheet_name=None):
         super().__init__()
+        self.sheet_name = sheet_name
         self.names_file_path = names_file_path
         self.template_pdf_path = template_pdf_path
         self.output_folder_path = output_folder_path
@@ -1415,7 +1497,7 @@ class CertificateGeneratorThread(QThread):
             if not self.layers:
                 raise ValueError("Add at least one column to the certificate")
 
-            headers, rows = read_sheet(self.names_file_path)
+            headers, rows = read_sheet(self.names_file_path, self.sheet_name)
             for layer in self.layers:
                 if layer["column"] not in headers:
                     raise KeyError(f"Column '{layer['column']}' isn't in the spreadsheet any more")
@@ -1467,7 +1549,7 @@ class CertificateGeneratorThread(QThread):
                 for layer in self.layers:
                     text = layer_value(layer, record)
                     if text:
-                        draw_text_layer(can, layer, text, fonts[layer["font"]], page_width)
+                        draw_text_layer(can, layer, text, fonts[layer["font"]], page_width, layer.get("qt_family"))
                 can.save()
                 packet.seek(0)
 
@@ -1499,6 +1581,7 @@ class ElidedLabel(QLabel):
         self._full = text or ""
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(8)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignAbsolute | Qt.AlignVCenter)  # Arabic too
         self._refit()
 
     def setText(self, text):
@@ -1833,12 +1916,13 @@ class FloatPill(QFrame):
         p.drawRoundedRect(body, 6, 6)
 
 
-class ColumnMenuItem(QFrame):
-    """A row in the "Add" menu: column letter, header, a sample value and the detected kind."""
+class MenuRow(QFrame):
+    """A rich menu row: a small badge, a title, a muted line under it and a tag on the right."""
 
-    def __init__(self, info, on_pick, parent=None):
+    def __init__(self, badge, title, subtitle, tag, tag_kind, on_pick, selected=False, parent=None):
         super().__init__(parent)
         self.setObjectName("menuItem")
+        self.setProperty("selected", bool(selected))
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedWidth(280)
@@ -1846,24 +1930,24 @@ class ColumnMenuItem(QFrame):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 5, 10, 5)
         lay.setSpacing(10)
-        badge = QLabel(info["letter"])
-        badge.setObjectName("letterBadge")
-        badge.setFixedSize(18, 18)
-        badge.setAlignment(Qt.AlignCenter)
-        lay.addWidget(badge)
+        badge_lbl = QLabel(badge)
+        badge_lbl.setObjectName("letterBadge")
+        badge_lbl.setFixedSize(18, 18)
+        badge_lbl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(badge_lbl)
         col = QVBoxLayout()
         col.setSpacing(0)
-        title = ElidedLabel(info["header"])
-        title.setObjectName("menuTitle")
-        sample = ElidedLabel(info["sample"])
-        sample.setObjectName("menuSample")
-        col.addWidget(title)
-        col.addWidget(sample)
+        title_lbl = ElidedLabel(title)
+        title_lbl.setObjectName("menuTitle")
+        sub_lbl = ElidedLabel(subtitle)
+        sub_lbl.setObjectName("menuSample")
+        col.addWidget(title_lbl)
+        col.addWidget(sub_lbl)
         lay.addLayout(col, 1)
-        kind = QLabel(KIND_LABELS.get(info["kind"], "Text").upper())
-        kind.setObjectName("kindTag")
-        kind.setProperty("kind", info["kind"])
-        lay.addWidget(kind)
+        tag_lbl = QLabel(tag)
+        tag_lbl.setObjectName("kindTag")
+        tag_lbl.setProperty("kind", tag_kind)
+        lay.addWidget(tag_lbl)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -2271,7 +2355,6 @@ class PreviewCanvas(QWidget):
     MARGIN = 56
     SNAP_PX = 7
     HANDLE = 8
-    REF_PX = 200.0
 
     def __init__(self, app):
         super().__init__()
@@ -2374,20 +2457,11 @@ class PreviewCanvas(QWidget):
     def _ref_path(self, family, text):
         key = (family, text)
         hit = self._path_cache.get(key)
-        if hit is not None:
-            return hit
-        font = QFont(family)
-        font.setPixelSize(int(self.REF_PX))
-        font.setKerning(False)
-        font.setHintingPreference(QFont.PreferNoHinting)
-        fm = QFontMetricsF(font)
-        path = QPainterPath()
-        path.addText(0, 0, font, text)
-        value = (path, fm.horizontalAdvance(text), fm.ascent(), fm.descent())
-        if len(self._path_cache) > 500:
-            self._path_cache.clear()
-        self._path_cache[key] = value
-        return value
+        if hit is None:
+            if len(self._path_cache) > 500:
+                self._path_cache.clear()
+            hit = self._path_cache[key] = build_text_path(family, text)
+        return hit
 
     def text_items(self):
         items = []
@@ -2404,7 +2478,7 @@ class PreviewCanvas(QWidget):
                 text = layer["column"]
             ref_path, ref_w, ref_asc, ref_desc = self._ref_path(self.app.qt_family_for(layer), text)
             size = float(layer.get("size") or 30)
-            k = size * z / self.REF_PX
+            k = size * z / TEXT_REF_PX
             width = ref_w * k
             left_pt = text_left_in_box(layer, width / z, self.page_w)
             bx = r.left() + left_pt * z
@@ -2823,6 +2897,9 @@ class CertificateGeneratorApp(QMainWindow):
         self.layers = []                # text fields placed on the certificate
         self.file_name_column = None    # column the PDF files are named after
         self.signatures = []            # dicts: path, pixmap, x_pts, y_pts (top edge), w_pts, h_pts, scale
+        self.sheet_name = None          # chosen sheet of an Excel workbook
+        self.sheet_names = []
+        self._book_cache = None         # (path, modified time, every sheet) so switching sheets is instant
         self.sheet_headers = []
         self.sheet_rows = []
         self.columns = []               # column profiles (kind, sample, …)
@@ -2971,8 +3048,21 @@ class CertificateGeneratorApp(QMainWindow):
         self.names_row.clicked.connect(self.browse_names)
         self.template_row.clicked.connect(self.browse_template)
         self.font_row.clicked.connect(self.browse_font)
-        for row in (self.names_row, self.template_row, self.font_row):
-            card.body.addWidget(row)
+        card.body.addWidget(self.names_row)
+        self.sheet_row = QWidget()
+        sheet_lay = QHBoxLayout(self.sheet_row)
+        sheet_lay.setContentsMargins(38, 0, 4, 4)
+        sheet_lay.setSpacing(10)
+        sheet_label = QLabel("Sheet")
+        sheet_label.setObjectName("fieldLabel")
+        sheet_lay.addWidget(sheet_label)
+        self.sheet_btn = PickerButton()
+        self.sheet_btn.clicked.connect(self._change_sheet)
+        sheet_lay.addWidget(self.sheet_btn, 1)
+        self.sheet_row.setVisible(False)
+        card.body.addWidget(self.sheet_row)
+        card.body.addWidget(self.template_row)
+        card.body.addWidget(self.font_row)
         self.files_card = card
         return card
 
@@ -3201,8 +3291,66 @@ class CertificateGeneratorApp(QMainWindow):
 
     def set_names_file(self, path):
         self.names_file_path = path
+        self.sheet_name = None
+        try:
+            book = self._workbook(path)
+        except Exception:
+            book = {}
+        if len(book) > 1:
+            self.sheet_name = self._ask_sheet(book) or next(iter(book))
         self._load_sheet()
         self._queue_save()
+
+    def _workbook(self, path):
+        """Every sheet of the spreadsheet, read once per version of the file."""
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            stamp = None
+        if self._book_cache and self._book_cache[0] == path and self._book_cache[1] == stamp:
+            return self._book_cache[2]
+        book = read_workbook(path)
+        self._book_cache = (path, stamp, book)
+        return book
+
+    def _ask_sheet(self, book, current=None, anchor=None):
+        """Menu asking which sheet to use. Returns the sheet name, or None if dismissed."""
+        menu = style_menu(QMenu(self))
+        header = QLabel("Which sheet has the names?")
+        header.setObjectName("menuHeader")
+        header_action = QWidgetAction(menu)
+        header_action.setDefaultWidget(header)
+        menu.addAction(header_action)
+        chosen = []
+        for i, (name, (headers, rows)) in enumerate(book.items(), 1):
+            found = detect_name_column(profile_columns(headers, rows)) if headers else None
+            meta = f"{len(rows)} row{'s' if len(rows) != 1 else ''} · {len(headers)} columns" if headers else "Empty"
+
+            def pick(sheet=name):
+                chosen.append(sheet)
+                menu.close()
+
+            row = MenuRow(str(i), name, meta, f"NAMES · {found['letter']}" if found else "",
+                          "name" if found else "", pick, selected=(name == current))
+            action = QWidgetAction(menu)
+            action.setDefaultWidget(row)
+            menu.addAction(action)
+        anchor = anchor or self.names_row
+        menu.exec(anchor.mapToGlobal(QPoint(0, anchor.height() + 4)))
+        return chosen[0] if chosen else None
+
+    def _change_sheet(self):
+        if not self.names_file_path:
+            return
+        try:
+            book = self._workbook(self.names_file_path)
+        except Exception:
+            return
+        choice = self._ask_sheet(book, self.sheet_name, self.sheet_btn)
+        if choice and choice != self.sheet_name:
+            self.sheet_name = choice
+            self._load_sheet()
+            self._queue_save()
 
     def set_template(self, path, initial=False):
         try:
@@ -3259,13 +3407,18 @@ class CertificateGeneratorApp(QMainWindow):
         self._clear_history()
         path = self.names_file_path
         self.sheet_headers, self.sheet_rows, self.columns = [], [], []
+        self.sheet_names = []
         error = None
         if path:
             if not os.path.exists(path):
                 error = "File not found"
             else:
                 try:
-                    self.sheet_headers, self.sheet_rows = read_sheet(path)
+                    book = self._workbook(path)
+                    self.sheet_names = list(book)
+                    if self.sheet_name not in book:
+                        self.sheet_name = self.sheet_names[0] if self.sheet_names else None
+                    self.sheet_headers, self.sheet_rows = book.get(self.sheet_name, ([], []))
                     self.columns = profile_columns(self.sheet_headers, self.sheet_rows)
                 except Exception as exc:
                     error = f"Couldn't read it: {exc}"
@@ -3286,6 +3439,10 @@ class CertificateGeneratorApp(QMainWindow):
             self.names_row.set_error(True, error or "No columns found")
         else:
             self.names_row.set_empty()
+        many = len(self.sheet_names) > 1
+        self.sheet_row.setVisible(many)
+        if many:
+            self.sheet_btn.setText(self.sheet_name or "")
         self.preview_index = 0
         self.close_popover()
         self._rebuild_records()
@@ -3433,7 +3590,8 @@ class CertificateGeneratorApp(QMainWindow):
             def pick(header=info["header"]):
                 menu.close()
                 QTimer.singleShot(0, lambda: self._add_layer(header))
-            item = ColumnMenuItem(info, pick)
+            item = MenuRow(info["letter"], info["header"], info["sample"],
+                           KIND_LABELS.get(info["kind"], "Text").upper(), info["kind"], pick)
             action = QWidgetAction(menu)
             action.setDefaultWidget(item)
             menu.addAction(action)
@@ -3890,6 +4048,7 @@ class CertificateGeneratorApp(QMainWindow):
             ensure_layer_box(layer, self.canvas.page_w)
             spec = {key: layer.get(key) for key in LAYER_KEYS}
             spec["font"] = self.layer_font_path(layer)
+            spec["qt_family"] = self.qt_family_for(layer)
             layers.append(spec)
         signatures = []
         for sig in self.signatures:
@@ -3897,7 +4056,7 @@ class CertificateGeneratorApp(QMainWindow):
                 signatures.append({k: sig.get(k) for k in ("path", "x_pts", "y_pts", "w_pts", "h_pts")})
         self.generator_thread = CertificateGeneratorThread(
             self.names_file_path, self.template_pdf_path, self.output_folder_path,
-            layers, self.key_column(), signatures)
+            layers, self.key_column(), signatures, self.sheet_name)
         self.generator_thread.progress_updated.connect(self.progress_bar.setValue)
         self.generator_thread.status_updated.connect(lambda text: self._set_status(text))
         self.generator_thread.completed.connect(self._on_generation_done)
@@ -4012,6 +4171,8 @@ class CertificateGeneratorApp(QMainWindow):
                 layers = [legacy]
                 self.file_name_column = legacy_column
             self.layers = layers
+            sheet = data.get("sheet_name")
+            self.sheet_name = sheet if isinstance(sheet, str) and sheet else None
             name_by = data.get("file_name_column")
             if isinstance(name_by, str) and name_by:
                 self.file_name_column = name_by
@@ -4047,6 +4208,7 @@ class CertificateGeneratorApp(QMainWindow):
                 "font_path": self.font_path,
                 "layers": [{key: layer.get(key) for key in LAYER_KEYS} for layer in self.layers],
                 "file_name_column": self.file_name_column,
+                "sheet_name": self.sheet_name,
                 "signatures": [{key: sig.get(key) for key in ("path", "x_pts", "y_pts", "scale", "w_pts", "h_pts")}
                                for sig in self.signatures],
             })
