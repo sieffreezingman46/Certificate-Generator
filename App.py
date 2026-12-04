@@ -1,68 +1,148 @@
 import sys
 import subprocess
 import importlib
+import importlib.util
 import io
 import os
+import site
 import json
 from pathlib import Path
 import time
 import urllib.request
 import hashlib
 import threading
- 
+import re
+import math
+import datetime
 
-# --- Ensure required packages are installed before importing them ---
 
-_PRINT_LOCK = threading.Lock()
-
-def safe_print(*args, **kwargs):
-    try:
-        with _PRINT_LOCK:
-            print(*args, **kwargs)
-            try:
-                sys.stdout.flush()
-            except Exception:
-                pass
-    except Exception:
-        pass
-
+# --- Console output: a coloured banner, then one quiet line per step (same look as Pulse) ---
 
 # Application version for comparison with GitHub Releases (semantic version without leading 'v')
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 
-def print_start_banner():
+PURPLE, DIM, RESET = "\033[38;2;142;68;173m", "\033[2m", "\033[0m"  # the app's purple, #8E44AD
+_COLOUR_CODE = re.compile(r"(\033\[[0-9;]*m)")
+_console_colours = None  # (handle, normal colours) for old Windows consoles that don't read colour codes
+_PRINT_LOCK = threading.Lock()
+
+
+def _colour_wanted():
+    """Colour in real consoles and editors' run panels; not in IDLE or when output goes to a file."""
+    if sys.stdout is None or "idlelib" in sys.modules:
+        return False
     try:
-        safe_print(f"""
- ██████╗███████╗██████╗ ████████╗██╗███████╗██╗ ██████╗ █████╗ ████████╗███████╗
-██╔════╝██╔════╝██╔══██╗╚══██╔══╝██║██╔════╝██║██╔════╝██╔══██╗╚══██╔══╝██╔════╝
-██║     █████╗  ██████╔╝   ██║   ██║█████╗  ██║██║     ███████║   ██║   █████╗  
-██║     ██╔══╝  ██╔══██╗   ██║   ██║██╔══╝  ██║██║     ██╔══██║   ██║   ██╔══╝  
-╚██████╗███████╗██║  ██║   ██║   ██║██║     ██║╚██████╗██║  ██║   ██║   ███████╗
- ╚═════╝╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝╚═╝     ╚═╝ ╚═════╝╚═╝  ╚═╝   ╚═╝   ╚══════╝
-                                                                                
- ██████╗ ███████╗███╗   ██╗███████╗██████╗  █████╗ ████████╗ ██████╗ ██████╗    
-██╔════╝ ██╔════╝████╗  ██║██╔════╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══██╗██╔══██╗   
-██║  ███╗█████╗  ██╔██╗ ██║█████╗  ██████╔╝███████║   ██║   ██║   ██║██████╔╝   
-██║   ██║██╔══╝  ██║╚██╗██║██╔══╝  ██╔══██╗██╔══██║   ██║   ██║   ██║██╔══██╗   
-╚██████╔╝███████╗██║ ╚████║███████╗██║  ██║██║  ██║   ██║   ╚██████╔╝██║  ██║   
- ╚═════╝ ╚══════╝╚═╝  ╚═══╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝   
-
-Automated Certificate Generator v{APP_VERSION}
-Smart PDF name placement with customizable UI
-
-""")
+        if sys.stdout.isatty():
+            return True
     except Exception:
         pass
+    return bool(os.environ.get("PYCHARM_HOSTED") or os.environ.get("TERM_PROGRAM") == "vscode"
+                or os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"))
+
+
+def setup_console():
+    """UTF-8 output for the banner, and the purple this console can show."""
+    global PURPLE, DIM, RESET, _console_colours
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if not _colour_wanted():
+        PURPLE = DIM = RESET = ""
+        return
+    if sys.platform == "win32":
+        # Windows 10/11 consoles show the exact purple once colour codes are switched on.
+        # Old-style consoles can't read them, so those get coloured through the console itself.
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetStdHandle.restype = wt.HANDLE
+            handle, mode = kernel32.GetStdHandle(-11), wt.DWORD()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) and not kernel32.SetConsoleMode(handle, mode.value | 0x0004):
+                class ScreenInfo(ctypes.Structure):
+                    _fields_ = [("size", wt._COORD), ("cursor", wt._COORD), ("attributes", wt.WORD),
+                                ("window", wt.SMALL_RECT), ("max_size", wt._COORD)]
+                info = ScreenInfo()
+                kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info))
+                _console_colours = (handle, info.attributes)
+        except Exception:
+            PURPLE = DIM = RESET = ""
+        return
+    # macOS and Linux: the exact purple only where the terminal says it can show it
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        return
+    PURPLE = "\033[38;5;133m" if "256" in os.environ.get("TERM", "") else "\033[35m"
+
+
+def _print_with_console_colours(text, end="\n"):
+    """Old Windows consoles: switch the console's text colour at each colour code instead of printing it."""
+    import ctypes
+    handle, normal = _console_colours
+    background = normal & 0xF0
+    colours = {PURPLE: background | 0x05, DIM: background | 0x08, RESET: normal}  # purple, grey, normal
+    for part in _COLOUR_CODE.split(text):
+        if part in colours:
+            sys.stdout.flush()
+            ctypes.windll.kernel32.SetConsoleTextAttribute(handle, colours[part])
+        elif part:
+            sys.stdout.write(part)
+    sys.stdout.write(end)
+    sys.stdout.flush()
+
+
+def safe_print(*args, **kwargs):
+    """print() that never crashes: no console at all (packaged app) or one that can't show a character."""
+    try:
+        with _PRINT_LOCK:
+            if sys.stdout is None:
+                return
+            text = kwargs.pop("sep", " ").join(str(a) for a in args)
+            if _console_colours and kwargs.get("file", sys.stdout) is sys.stdout:
+                _print_with_console_colours(text, kwargs.get("end", "\n"))
+                return
+            try:
+                print(text, flush=True, **kwargs)
+            except UnicodeEncodeError:
+                encoding = sys.stdout.encoding or "ascii"
+                print(text.encode(encoding, "replace").decode(encoding), flush=True, **kwargs)
+    except Exception:
+        pass
+
+
+def print_start_banner():
+    safe_print(f"""{PURPLE}
+ ██████╗███████╗██████╗ ████████╗██╗███████╗██╗ ██████╗ █████╗ ████████╗███████╗
+██╔════╝██╔════╝██╔══██╗╚══██╔══╝██║██╔════╝██║██╔════╝██╔══██╗╚══██╔══╝██╔════╝
+██║     █████╗  ██████╔╝   ██║   ██║█████╗  ██║██║     ███████║   ██║   █████╗
+██║     ██╔══╝  ██╔══██╗   ██║   ██║██╔══╝  ██║██║     ██╔══██║   ██║   ██╔══╝
+╚██████╗███████╗██║  ██║   ██║   ██║██║     ██║╚██████╗██║  ██║   ██║   ███████╗
+ ╚═════╝╚══════╝╚═╝  ╚═╝   ╚═╝   ╚═╝╚═╝     ╚═╝ ╚═════╝╚═╝  ╚═╝   ╚═╝   ╚══════╝
+
+ ██████╗ ███████╗███╗   ██╗███████╗██████╗  █████╗ ████████╗ ██████╗ ██████╗
+██╔════╝ ██╔════╝████╗  ██║██╔════╝██╔══██╗██╔══██╗╚══██╔══╝██╔═══██╗██╔══██╗
+██║  ███╗█████╗  ██╔██╗ ██║█████╗  ██████╔╝███████║   ██║   ██║   ██║██████╔╝
+██║   ██║██╔══╝  ██║╚██╗██║██╔══╝  ██╔══██╗██╔══██║   ██║   ██║   ██║██╔══██╗
+╚██████╔╝███████╗██║ ╚████║███████╗██║  ██║██║  ██║   ██║   ╚██████╔╝██║  ██║
+ ╚═════╝ ╚══════╝╚═╝  ╚═══╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝{RESET}
+
+Automated Certificate Generator v{APP_VERSION}
+{DIM}Smart PDF name placement with customizable UI{RESET}
+""")
+
+
+def status(text):
+    safe_print(f"{DIM}›{RESET} {text}")
+
+
+def step(label, text):
+    status(f"{label:<11} {text}")
 
 
 def _print_exit_and_wait():
     try:
-        safe_print("Exiting....")
-        try:
-            import sys as _sys
-            _sys.stdout.flush()
-        except Exception:
-            pass
+        status("Exiting....")
         time.sleep(2)
     except Exception:
         pass
@@ -109,81 +189,45 @@ def pre_start_update_check():
     Uses git to compare local and remote; does not modify files or restart.
     """
     try:
-        safe_print("\n========== update: pre-flight ==========")
-        safe_print("[update] initializing...")
+        step("update", "initializing...")
         repo_dir = Path(__file__).resolve().parent
         if not (repo_dir / ".git").exists():
-            safe_print("[update] repo: not a git repository -> skip")
-            safe_print("========== update: done =========\n")
+            step("update", f"not a git repository {DIM}(skipped){RESET}")
             return
 
         def run_git(*args):
             return subprocess.run(["git", *args], cwd=str(repo_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-        # Fetch quietly
-        safe_print("[update] fetching: remote refs ...")
+        step("update", "fetching remote refs...")
         run_git("fetch", "--all", "--prune", "--quiet")
-        safe_print("[update] fetching: ok")
+        step("update", "fetched")
 
-        # Current branch
         res_branch = run_git("rev-parse", "--abbrev-ref", "HEAD")
         branch = (res_branch.stdout or "").strip()
         if res_branch.returncode != 0 or branch == "HEAD":
-            safe_print("[update] branch: detached or unknown -> skip")
-            safe_print("========== update: done =========\n")
+            step("update", f"branch detached or unknown {DIM}(skipped){RESET}")
             return
 
         res_upstream = run_git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-        if res_upstream.returncode == 0:
-            upstream_ref = res_upstream.stdout.strip()
-        else:
-            upstream_ref = f"origin/{branch}"
-        safe_print(f"[update] upstream: {upstream_ref}")
+        upstream_ref = res_upstream.stdout.strip() if res_upstream.returncode == 0 else f"origin/{branch}"
+        step("update", f"upstream {DIM}{upstream_ref}{RESET}")
 
         res_local = run_git("rev-parse", "HEAD")
         res_remote = run_git("rev-parse", upstream_ref)
         if res_local.returncode != 0 or res_remote.returncode != 0:
-            safe_print("[update] compare: failed -> skip")
-            safe_print("========== update: done =========\n")
+            step("update", f"compare failed {DIM}(skipped){RESET}")
             return
 
         local_sha = (res_local.stdout or "").strip()
         remote_sha = (res_remote.stdout or "").strip()
         if not local_sha or not remote_sha or local_sha == remote_sha:
-            safe_print("[update] status: up-to-date ✓")
-            safe_print("========== update: done =========\n")
+            step("update", "up to date ✓")
             return
-
-        safe_print(f"[update] status: behind  {local_sha[:7]} -> {remote_sha[:7]}")
-        safe_print("[update] action: will apply after UI loads")
-        safe_print("========== update: done =========\n")
+        step("update", f"behind {DIM}{local_sha[:7]} → {remote_sha[:7]}{RESET}")
+        step("update", "will apply after UI loads")
     except Exception:
-        safe_print("[update] error: pre-flight check skipped")
-        try:
-            safe_print("========== update: done =========\n")
-        except Exception:
-            pass
-def _get_package_version(module):
-    return getattr(module, "__version__", getattr(module, "Version", "?"))
+        step("update", f"error {DIM}(pre-flight check skipped){RESET}")
 
-def ensure_package(package_import_name, pip_name=None):
-    package_to_install = pip_name or package_import_name
-    safe_print(f"Checking {package_to_install} ...")
-    try:
-        module = importlib.import_module(package_import_name)
-        safe_print(f"{package_to_install}: OK (v{_get_package_version(module)})")
-        return
-    except ImportError:
-        safe_print(f"{package_to_install}: missing")
-
-    safe_print(f"Installing {package_to_install} ...")
-    try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", package_to_install])
-        module = importlib.import_module(package_import_name)
-        safe_print(f"Installed {package_to_install} (v{_get_package_version(module)})")
-    except Exception as e:
-        safe_print(f"Failed to install {package_to_install}: {e}")
-        sys.exit(1)
 
 # Map import names to pip package names where they differ
 REQUIRED_PACKAGES = [
@@ -196,19 +240,47 @@ REQUIRED_PACKAGES = [
     ("PySide6", "PySide6"),
 ]
 
+
+def _get_package_version(module):
+    return getattr(module, "__version__", getattr(module, "Version", "?"))
+
+
+def ensure_package(package_import_name, pip_name=None):
+    package_to_install = pip_name or package_import_name
+    try:
+        module = importlib.import_module(package_import_name)
+        step(package_to_install, f"OK  {DIM}v{_get_package_version(module)}{RESET}")
+        return
+    except ImportError:
+        step(package_to_install, "missing")
+
+    step(package_to_install, "installing...")
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", package_to_install])
+        importlib.invalidate_caches()
+        user_site = site.getusersitepackages()  # pip may have used the per-user folder
+        if os.path.isdir(user_site) and user_site not in sys.path:
+            site.addsitedir(user_site)
+        module = importlib.import_module(package_import_name)
+        step(package_to_install, f"installed  {DIM}v{_get_package_version(module)}{RESET}")
+    except Exception as e:
+        step(package_to_install, f"failed to install: {e}")
+        sys.exit(1)
+
+
+setup_console()
 print_start_banner()
 # Run update check before dependency checks (synchronous to keep output clean)
-try:
-    pre_start_update_check()
-except Exception:
-    pass
+pre_start_update_check()
+safe_print()
 if getattr(sys, "frozen", False):
-    safe_print("Running in packaged mode - skipping dependency checks.\n")
+    status("Running in packaged mode - skipping dependency checks.")
 else:
-    safe_print("Checking required packages...")
+    status("Checking required packages...")
     for import_name, pip_name in REQUIRED_PACKAGES:
         ensure_package(import_name, pip_name)
-    safe_print("All required packages are present.\n")
+    status("All required packages are present.")
+safe_print()
 
 # Safe to import third-party libraries now
 import pandas as pd
@@ -222,16 +294,22 @@ from PIL import Image
 import fitz  # PyMuPDF
 
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-    QGridLayout, QLabel, QLineEdit, QPushButton, QProgressBar, 
-    QFileDialog, QMessageBox, QGroupBox, QSpinBox, QFrame,
-    QDialog, QSizePolicy, QScrollArea, QSplitter, QSlider, QColorDialog
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QLabel, QLineEdit, QPushButton, QProgressBar,
+    QFileDialog, QMessageBox, QSpinBox, QFrame, QDialog, QSizePolicy,
+    QScrollArea, QSlider, QColorDialog, QToolButton, QMenu, QWidgetAction,
+    QButtonGroup, QAbstractButton, QAbstractSpinBox, QStackedWidget
 )
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize, QRect, QPoint
+from PySide6.QtCore import (
+    Qt, QThread, Signal, QTimer, QSize, QRect, QRectF, QPoint, QPointF, QEvent,
+    QByteArray, QPropertyAnimation, QEasingCurve
+)
 from PySide6.QtGui import (
     QPixmap, QPainter, QPen, QFont, QIcon, QFontDatabase, QBrush, QColor,
-    QPolygon
+    QImage, QPainterPath, QTransform, QFontMetricsF, QConicalGradient,
+    QPalette, QDoubleValidator, QShortcut, QKeySequence
 )
+from PySide6.QtSvg import QSvgRenderer
 # Default raw URL for HTTP updater (can be overridden by APP_UPDATE_URL env)
 GITHUB_RAW_APP_URL = os.environ.get(
     "APP_UPDATE_URL",
@@ -650,1309 +728,2089 @@ def capitalize_each_word_preserving_rest(name):
     return " ".join(capitalized_words)
 
 
-class ArrowButton(QPushButton):
-    def __init__(self, arrow_direction="up", parent=None):
-        super().__init__(parent)
-        self.arrow_direction = arrow_direction
-        self.setFixedSize(10, 10) # Make it a square
+# ============================================================================
+# Look and feel: a calm, light design language (shared with Pulse)
+# ============================================================================
 
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("white"))
+APP_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+           else Path(__file__).resolve().parent)
+FONTS_DIR = APP_DIR / "Fonts"
 
-        w = self.width()
-        h = self.height()
-        
-        # Centered triangle points for 10x10
-        if self.arrow_direction == "up":
-            points = [QPoint(w/2, h/2 - 3), QPoint(w/2 - 3, h/2 + 2), QPoint(w/2 + 3, h/2 + 2)]
-        else: # down
-            points = [QPoint(w/2, h/2 + 3), QPoint(w/2 - 3, h/2 - 2), QPoint(w/2 + 3, h/2 - 2)]
-            
-        painter.drawPolygon(QPolygon(points))
+C = {
+    "bg": "#18181B",           # window and side panel
+    "panel": "#1F1F23",        # popover, menus, floating bars
+    "field": "#26262B",        # inputs and buttons
+    "stage": "#111113",        # behind the page preview
+    "text": "#EDEDEF",
+    "text2": "#A1A1AA",
+    "text3": "#71717A",
+    "accent": "#8E44AD",       # the app's original purple
+    "accent_hover": "#9B59B6",
+    "accent_press": "#7D3C98",
+    "accent_text": "#C9A3E0",  # purple for text and icons on dark
+    "accent_line": "#B07CD8",  # selection frames on the preview
+    "red": "#E5484D",
+    "red_text": "#FF6B6F",
+    "green": "#3DD68C",
+    "amber": "#F5A524",
+}
+
+# Text colours offered in the style menu (a custom colour is always one click away)
+SWATCHES = [
+    ("Ink", "#111111"), ("White", "#FFFFFF"), ("Navy", "#1D3557"), ("Royal blue", "#2B59C3"),
+    ("Emerald", "#0F6B4F"), ("Gold", "#B8860B"), ("Burgundy", "#7B1E2B"),
+]
+
+# Line icons, Lucide style (same set Pulse uses)
+ICON_PATHS = {
+    "award": '<path d="m15.477 12.89 1.515 8.526a.5.5 0 0 1-.81.47l-3.58-2.687a1 1 0 0 0-1.197 0l-3.586 2.686a.5.5 0 0 1-.81-.469l1.514-8.526"/><circle cx="12" cy="8" r="6"/>',
+    "sheet": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>',
+    "file": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 13h6"/><path d="M9 17h4"/>',
+    "type": '<path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>',
+    "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    "folderOpen": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    "minus": '<path d="M5 12h14"/>',
+    "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    "chevronLeft": '<path d="m15 18-6-6 6-6"/>',
+    "chevronRight": '<path d="m9 18 6-6-6-6"/>',
+    "chevronDown": '<path d="m6 9 6 6 6-6"/>',
+    "bold": '<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>',
+    "italic": '<path d="M19 4h-9"/><path d="M14 20H5"/><path d="M15 4 9 20"/>',
+    "underline": '<path d="M6 4v6a6 6 0 0 0 12 0V4"/><path d="M4 20h16"/>',
+    "case": '<path d="m3 15 4-8 4 8"/><path d="M4 13h6"/><circle cx="18" cy="12" r="3"/><path d="M21 9v6"/>',
+    "alignLeft": '<path d="M21 6H3"/><path d="M15 12H3"/><path d="M17 18H3"/>',
+    "alignCenter": '<path d="M21 6H3"/><path d="M17 12H7"/><path d="M19 18H5"/>',
+    "alignRight": '<path d="M21 6H3"/><path d="M21 12H9"/><path d="M21 18H7"/>',
+    "center": '<path d="M12 2v20"/><path d="M8 10H4a2 2 0 0 1-2-2V6c0-1.1.9-2 2-2h4"/><path d="M16 10h4a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-4"/><path d="M8 20H7a2 2 0 0 1-2-2v-2c0-1.1.9-2 2-2h1"/><path d="M16 14h1a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-1"/>',
+    "fit": '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+    "trash": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+}
+
+QSS = """
+QMainWindow, QWidget#root { background: @bg; }
+QLabel { background: transparent; color: @text; }
+QToolTip { color: @text; background: #2A2A30; border: 1px solid rgba(255,255,255,30); border-radius: 4px;
+           padding: 4px 7px; font-size: 12px; }
+
+QFrame#sidebar { background: @bg; border-right: 1px solid #0C0C0E; }
+QLabel#logo { background: @accent; border-radius: 6px; }
+QLabel#brandName { font-size: 13px; font-weight: 600; }
+QLabel#brandSub { font-size: 11px; color: @text3; }
+QFrame#footer { background: @bg; border-top: 1px solid rgba(255,255,255,16); }
+
+QFrame#section { background: transparent; border: none; border-top: 1px solid rgba(255,255,255,14); }
+QLabel#sectionTitle { font-size: 11px; font-weight: 600; color: @text3; }
+QLabel#sectionCount { font-size: 11px; color: @text3; }
+QLabel#muted { color: @text3; font-size: 12px; }
+QLabel#fieldLabel { color: @text2; font-size: 12px; }
+QLabel#detectText { font-size: 11px; color: @text3; }
+
+QFrame#fileRow, QFrame#layerRow, QFrame#sigChip { background: transparent; border: 1px solid transparent; border-radius: 6px; }
+QFrame#fileRow:hover, QFrame#layerRow:hover, QFrame#sigChip:hover { background: rgba(255,255,255,10); }
+QFrame#fileRow[error="true"] { background: rgba(229,72,77,18); border-color: rgba(229,72,77,150); }
+QFrame#layerRow[selected="true"], QFrame#sigChip[selected="true"] { background: rgba(142,68,173,40);
+                                                                    border-color: rgba(176,124,216,150); }
+QLabel#fileTitle { font-size: 13px; }
+QLabel#fileTitle[empty="true"] { color: @text2; }
+QLabel#fileMeta { font-size: 11px; color: @text3; }
+QLabel#fileMeta[error="true"] { color: @red_text; }
+QLabel#layerTitle { font-size: 12px; color: @text2; }
+QLabel#sizeText { font-size: 11px; color: @text3; }
+QLabel#letterBadge { background: rgba(255,255,255,14); border-radius: 4px; color: @text2; font-size: 10px; font-weight: 600; }
+QLabel#letterBadge[detected="true"] { background: @accent; color: #FFFFFF; }
+QLabel#kindTag { color: @text3; font-size: 10px; font-weight: 600; }
+QLabel#kindTag[kind="name"] { color: @accent_text; }
+QLabel#sigThumb { background: #FFFFFF; border-radius: 3px; }
+QLabel#sigMeta { font-size: 11px; color: @text3; }
+
+QFrame#menuItem { background: transparent; border-radius: 4px; }
+QFrame#menuItem:hover { background: rgba(142,68,173,110); }
+QLabel#menuTitle { font-size: 12px; }
+QLabel#menuSample { font-size: 11px; color: @text3; }
+
+QPushButton { background: @field; color: @text; border: 1px solid rgba(255,255,255,22); border-radius: 5px;
+              padding: 5px 12px; font-size: 12px; }
+QPushButton:hover { background: #2E2E34; border-color: rgba(255,255,255,40); }
+QPushButton:pressed { background: #232328; }
+QPushButton:disabled { color: @text3; background: transparent; border-color: rgba(255,255,255,12); }
+QPushButton#primary { color: #F1E4FA; font-size: 13px; font-weight: 600; min-height: 34px; padding: 0 18px;
+    border-radius: 18px;
+    border: 1px solid qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(200,148,235,150), stop:1 rgba(150,124,244,150));
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(142,68,173,95), stop:1 rgba(110,70,201,95)); }
+QPushButton#primary:hover { color: #FFFFFF;
+    border: 1px solid qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(214,170,245,210), stop:1 rgba(170,148,252,210));
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(142,68,173,140), stop:1 rgba(110,70,201,140)); }
+QPushButton#primary:pressed {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(142,68,173,70), stop:1 rgba(110,70,201,70)); }
+QPushButton#primary:disabled { color: rgba(241,228,250,120);
+    border: 1px solid rgba(190,140,230,60);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(142,68,173,40), stop:1 rgba(110,70,201,40)); }
+QPushButton#link { background: transparent; border: none; color: @text2; padding: 2px 6px; min-height: 20px; }
+QPushButton#link:hover { color: @text; background: rgba(255,255,255,12); }
+QPushButton#link:disabled { color: rgba(255,255,255,55); }
+QPushButton#picker { text-align: left; padding: 0 26px 0 8px; min-height: 26px; max-height: 26px; }
+QPushButton#danger { background: transparent; border: none; color: @red_text; padding: 0 6px; min-height: 26px; }
+QPushButton#danger:hover { background: rgba(229,72,77,30); }
+QPushButton#zoomLabel { background: transparent; border: none; padding: 0 2px; min-width: 40px; min-height: 24px;
+                        font-size: 11px; color: @text2; }
+QPushButton#zoomLabel:hover { color: @text; }
+
+QToolButton { background: transparent; border: none; border-radius: 4px; color: @text2; }
+QToolButton:hover { background: rgba(255,255,255,14); }
+QToolButton:pressed { background: rgba(255,255,255,22); }
+QToolButton:checked { background: rgba(142,68,173,120); }
+QToolButton:disabled { background: transparent; }
+QToolButton#square { background: @field; border: 1px solid rgba(255,255,255,22); border-radius: 18px; }
+QToolButton#square:hover { background: #2E2E34; border-color: rgba(255,255,255,40); }
+QFrame#segment { background: @field; border: 1px solid rgba(255,255,255,18); border-radius: 5px; }
+QFrame#segment QToolButton { border-radius: 3px; }
+QFrame#segment QToolButton:checked { background: @accent; }
+
+QLabel#navTitle { font-size: 12px; font-weight: 600; }
+QLabel#navCount { font-size: 11px; color: @text3; }
+QLabel#popTitle { font-size: 13px; font-weight: 600; }
+QLabel#popSub { font-size: 11px; color: @text3; }
+QLabel#popLabel { font-size: 11px; color: @text3; }
+QFrame#popLine { background: rgba(255,255,255,16); max-height: 1px; min-height: 1px; border: none; }
+QFrame#vline { background: rgba(255,255,255,24); max-width: 1px; min-width: 1px; border: none; }
+
+QLineEdit#field, QSpinBox#field { background: @field; border: 1px solid rgba(255,255,255,22); border-radius: 5px;
+    padding: 3px 6px; min-height: 18px; font-size: 12px; color: @text; selection-background-color: rgba(142,68,173,170); }
+QLineEdit#field:focus, QSpinBox#field:focus { border-color: @accent_line; }
+
+QSlider::groove:horizontal { height: 3px; background: rgba(255,255,255,30); border-radius: 1px; }
+QSlider::sub-page:horizontal { background: @accent_line; border-radius: 1px; }
+QSlider::handle:horizontal { background: #EDEDEF; border: none; width: 12px; height: 12px; margin: -5px 0; border-radius: 6px; }
+QSlider::handle:horizontal:hover { background: #FFFFFF; }
+
+QProgressBar { background: rgba(255,255,255,18); border: none; border-radius: 1px; max-height: 3px; min-height: 3px; }
+QProgressBar::chunk { background: @accent_line; border-radius: 1px; }
+QLabel#status { color: @text3; font-size: 11px; }
+QLabel#status[state="error"] { color: @red_text; }
+QLabel#status[state="ok"] { color: @green; }
+
+QScrollArea { background: transparent; border: none; }
+QAbstractScrollArea::corner { background: transparent; border: none; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 1px 2px 0; }
+QScrollBar::handle:vertical { background: rgba(255,255,255,40); border-radius: 3px; min-height: 30px; }
+QScrollBar::handle:vertical:hover { background: rgba(255,255,255,72); }
+QScrollBar:horizontal { background: transparent; height: 8px; margin: 0 2px 1px 2px; }
+QScrollBar::handle:horizontal { background: rgba(255,255,255,40); border-radius: 3px; min-width: 30px; }
+QScrollBar::handle:horizontal:hover { background: rgba(255,255,255,72); }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0px; height: 0px; border: none; background: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+
+QFrame#stageEmpty { background: @stage; }
+QFrame#dropzone { background: transparent; border: 1px dashed rgba(255,255,255,40); border-radius: 8px; }
+QFrame#dropzone:hover { border-color: @accent_line; background: rgba(142,68,173,18); }
+QLabel#emptyTitle { font-size: 14px; font-weight: 600; }
+QLabel#emptySub { font-size: 12px; color: @text3; }
+
+QMenu { background: @panel; border: 1px solid rgba(255,255,255,26); border-radius: 6px; padding: 4px; }
+QMenu::item { padding: 6px 14px 6px 10px; border-radius: 4px; color: @text; font-size: 12px; }
+QMenu::item:selected { background: rgba(142,68,173,120); }
+QMenu::item:disabled { color: @text3; }
+QMenu::separator { height: 1px; background: rgba(255,255,255,18); margin: 4px; }
+QMenu::indicator { width: 12px; height: 12px; padding-left: 4px; }
+
+QDialog, QMessageBox { background: @panel; }
+QMessageBox QLabel { font-size: 13px; }
+"""
 
 
-class CustomSpinBox(QWidget):
-    valueChanged = Signal(int)
+def build_stylesheet():
+    css = QSS
+    # Longest names first so "@accent_text" isn't eaten by "@accent"
+    for key in sorted(C, key=len, reverse=True):
+        css = css.replace("@" + key, C[key])
+    return css
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._value = 0
-        self._min = 0
-        self._max = 100
-        self._suffix = ""
 
-        self.layout = QHBoxLayout(self)
-        self.layout.setContentsMargins(0, 0, 0, 0)
-        self.layout.setSpacing(0)
+def theme_palette():
+    """Dark palette, so dialogs and anything the style sheet doesn't reach match the app."""
+    pal = QPalette()
+    roles = {
+        QPalette.Window: C["bg"], QPalette.WindowText: C["text"], QPalette.Base: C["field"],
+        QPalette.AlternateBase: C["panel"], QPalette.Text: C["text"], QPalette.Button: C["field"],
+        QPalette.ButtonText: C["text"], QPalette.Highlight: C["accent"], QPalette.HighlightedText: "#FFFFFF",
+        QPalette.ToolTipBase: C["panel"], QPalette.ToolTipText: C["text"], QPalette.Link: C["accent_text"],
+        QPalette.PlaceholderText: C["text3"], QPalette.BrightText: "#FFFFFF", QPalette.Light: "#3A3A40",
+        QPalette.Midlight: "#2E2E34", QPalette.Mid: "#232328", QPalette.Dark: "#121214", QPalette.Shadow: "#000000",
+    }
+    for role, colour in roles.items():
+        pal.setColor(role, QColor(colour))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        pal.setColor(QPalette.Disabled, role, QColor(C["text3"]))
+    return pal
 
-        self.line_edit = QLineEdit(str(self._value))
-        self.line_edit.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
-        self.line_edit.textChanged.connect(self._on_text_changed)
-        
-        self.up_button = ArrowButton("up")
-        self.down_button = ArrowButton("down")
-        self.up_button.clicked.connect(self._increment)
-        self.down_button.clicked.connect(self._decrement)
 
-        button_layout = QVBoxLayout()
-        button_layout.setSpacing(0)
-        button_layout.setContentsMargins(0,0,0,0)
-        button_layout.addWidget(self.up_button)
-        button_layout.addWidget(self.down_button)
+def ui_dpr():
+    try:
+        return max(1.0, float(QApplication.instance().devicePixelRatio()))
+    except Exception:
+        return 1.0
 
-        self.layout.addWidget(self.line_edit)
-        self.layout.addLayout(button_layout)
 
-        # Make heights consistent with 2x 10px buttons
-        total_h = self.up_button.height() + self.down_button.height()
-        self.setFixedHeight(total_h)
-        self.line_edit.setFixedHeight(total_h)
+_ICON_CACHE = {}
 
-        # Make it compact (box-like) by constraining width
-        self.line_edit.setFixedWidth(40)
-        self.setFixedWidth(self.line_edit.width() + self.up_button.width() + 4)
-        
-        self.setStyleSheet("""
-            QLineEdit {
-                border: 1px solid #404040;
-                border-right: 0px;
-                border-top-left-radius: 6px;
-                border-bottom-left-radius: 6px;
-                padding: 0px 6px;
-                background-color: #3d3d3d;
-                color: #ffffff;
-                font-size: 11px;
-            }
-            ArrowButton {
-                background-color: #555555;
-                border-left: 1px solid #404040;
-                border-top: 0px;
-                border-bottom: 0px;
-                border-right: 1px solid #404040;
-            }
-            ArrowButton#up_button {
-                border-top-right-radius: 6px;
-            }
-            ArrowButton#down_button {
-                border-bottom-right-radius: 6px;
-            }
-            ArrowButton:hover {
-                background-color: #666666;
-            }
-            ArrowButton:pressed {
-                background-color: #444444;
-            }
-        """)
-        self.up_button.setObjectName("up_button")
-        self.down_button.setObjectName("down_button")
 
-    def _increment(self):
-        new_val = min(self._value + 1, self._max)
-        self.setValue(new_val)
+def icon_pixmap(name, color=None, size=16, stroke=1.8):
+    color = color or C["text2"]
+    key = (name, color, size, stroke)
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+           f'stroke="{color}" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">'
+           f'{ICON_PATHS.get(name, "")}</svg>')
+    dpr = ui_dpr()
+    pm = QPixmap(int(round(size * dpr)), int(round(size * dpr)))
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing)
+    QSvgRenderer(QByteArray(svg.encode("utf-8"))).render(painter)
+    painter.end()
+    pm.setDevicePixelRatio(dpr)
+    _ICON_CACHE[key] = pm
+    return pm
 
-    def _decrement(self):
-        new_val = max(self._value - 1, self._min)
-        self.setValue(new_val)
 
-    def _on_text_changed(self, text):
+def make_icon(name, color=None, size=16, on_color=None, stroke=1.8):
+    icon = QIcon()
+    icon.addPixmap(icon_pixmap(name, color, size, stroke), QIcon.Normal, QIcon.Off)
+    if on_color:
+        icon.addPixmap(icon_pixmap(name, on_color, size, stroke), QIcon.Normal, QIcon.On)
+    icon.addPixmap(icon_pixmap(name, "#4A4A52", size, stroke), QIcon.Disabled, QIcon.Off)
+    return icon
+
+
+def set_prop(widget, name, value):
+    """Set a dynamic property and make the style sheet notice it."""
+    if widget.property(name) == value:
+        return
+    widget.setProperty(name, value)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+def paint_soft_shadow(painter, rect, radius, layers=10, alpha=5, dy=6, rgb=(0, 0, 0)):
+    """A cheap, crisp drop shadow: stacked translucent rounded rectangles."""
+    painter.save()
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(rgb[0], rgb[1], rgb[2], alpha))
+    for i in range(layers, 0, -1):
+        painter.drawRoundedRect(QRectF(rect).adjusted(-i, -i + dy, i, i + dy), radius + i, radius + i)
+    painter.restore()
+
+
+def style_menu(menu):
+    """Rounded, borderless popup menus."""
+    menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
+    return menu
+
+
+def colour_luminance(hex_color):
+    c = QColor(hex_color or "#000000")
+    return 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF()
+
+
+# ============================================================================
+# Spreadsheets: reading, and Pulse-style column detection
+# ============================================================================
+
+SHEET_EXTS = (".xlsx", ".xlsm", ".xls", ".csv")
+FONT_EXTS = (".ttf", ".otf")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
+
+KIND_LABELS = {"name": "Name", "email": "Email", "phone": "Phone", "date": "Date", "number": "Number", "text": "Text"}
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_NUMBER_RE = re.compile(r"^[-+]?\d+(?:[.,]\d+)?%?$")
+_PHONE_RE = re.compile(r"^\+?[\d\s\-().]{7,22}$")
+_DATE_RE = re.compile(
+    r"^(\d{1,2}\s+[^\W\d_]+,?\s+\d{4}|[^\W\d_]+\s+\d{1,2},?\s+\d{4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+    r"|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?:,?\s+\d{1,2}:\d{2}(?::\d{2})?)?$")
+_PERSON_RE = re.compile(r"^[^\W\d_]+(?:[ .'’\-]+[^\W\d_]+)*\.?$")
+_NAME_HEADER_STRONG = re.compile(
+    r"^\s*(full[\s_]*name|name|names|student(?:[\s_]*name)?|participant(?:[\s_]*name)?|attendee(?:[\s_]*name)?"
+    r"|recipient(?:[\s_]*name)?|trainee(?:[\s_]*name)?|candidate(?:[\s_]*name)?|graduate(?:[\s_]*name)?"
+    r"|member(?:[\s_]*name)?|الاسم(?: الكامل)?|اسم(?: الطالب| المشارك| المتدرب)?)\s*$", re.I)
+_NAME_HEADER_WEAK = re.compile(r"name|student|participant|attendee|recipient|trainee|candidate|graduate|اسم", re.I)
+_NAME_HEADER_OTHER = re.compile(
+    r"course|company|event|school|universit|organi[sz]ation|program|file|user|team|group|class|workshop|"
+    r"instructor|trainer|teacher|father|mother|parent|manager|supervisor|first|last|middle|nick|sur|family|"
+    r"title|certificate|department|city|country|address|role|position|job|major|subject|track|level|grade|"
+    r"status|gender|nationality|location|branch|category|type|special", re.I)
+
+
+def column_letter(index):
+    letters, index = "", index + 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def format_cell(value):
+    """What a spreadsheet cell should read as on a certificate."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, datetime.datetime):
+        if value.hour or value.minute or value.second:
+            return f"{value.day} {value.strftime('%B %Y, %H:%M')}"
+        return f"{value.day} {value.strftime('%B %Y')}"
+    if isinstance(value, datetime.date):
+        return f"{value.day} {value.strftime('%B %Y')}"
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else f"{value:.10g}"
+    return str(value).strip()
+
+
+def read_sheet(path):
+    """Read the first sheet: (headers, rows), every cell already turned into display text."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xlsm", ".xls"):
+        df = pd.read_excel(path)
+    else:
+        df, error = None, None
+        for encoding in ("utf-8-sig", "cp1256", "latin-1"):
+            try:
+                df = pd.read_csv(path, encoding=encoding, dtype=str, keep_default_na=False)
+                break
+            except UnicodeDecodeError as exc:
+                error = exc
+        if df is None:
+            raise error or ValueError("Couldn't read this CSV file")
+    headers, seen = [], set()
+    for i, col in enumerate(df.columns):
+        name = str(col).strip()
+        if not name or name.lower().startswith("unnamed:"):
+            name = f"Column {column_letter(i)}"
+        if name in seen:
+            name = f"{name} ({column_letter(i)})"
+        seen.add(name)
+        headers.append(name)
+    rows = [[format_cell(v) for v in row] for row in df.itertuples(index=False, name=None)]
+    return headers, rows
+
+
+def _looks_like_person(value):
+    return 1 <= len(value.split()) <= 6 and 2 <= len(value) <= 60 and bool(_PERSON_RE.match(value))
+
+
+def profile_columns(headers, rows):
+    """Describe each column (kind, sample, how name-like it is), like Pulse does for phone numbers."""
+    columns = []
+    for i, header in enumerate(headers):
+        values = [r[i] for r in rows if i < len(r) and r[i]]
+        if not values:
+            continue
+        sample = values[:500]
+        n = float(len(sample))
+
+        def share(test):
+            return sum(1 for v in sample if test(v)) / n
+
+        emails = share(lambda v: bool(_EMAIL_RE.match(v)))
+        numbers = share(lambda v: bool(_NUMBER_RE.match(v)))
+        phones = share(lambda v: bool(_PHONE_RE.match(v)) and 8 <= sum(ch.isdigit() for ch in v) <= 15)
+        dates = share(lambda v: bool(_DATE_RE.match(v)))
+        people = share(_looks_like_person)
+        avg_words = sum(len(v.split()) for v in sample) / n
+
+        if emails >= 0.6:
+            kind = "email"
+        elif dates >= 0.6:
+            kind = "date"
+        elif phones >= 0.6:
+            kind = "phone"
+        elif numbers >= 0.6:
+            kind = "number"
+        else:
+            kind = "text"
+
+        score = 0.0
+        if kind == "text":
+            strong = bool(_NAME_HEADER_STRONG.match(header))
+            other = bool(_NAME_HEADER_OTHER.search(header))
+            if strong:
+                score += 3
+            elif _NAME_HEADER_WEAK.search(header):
+                score += 1 if other else 2
+            score += 2 * people + (0.5 if 1.6 <= avg_words <= 4.5 else 0)
+            if score >= 2.4 and (strong or (people >= 0.5 and not other)):
+                kind = "name"
+        columns.append({"index": i, "letter": column_letter(i), "header": header, "kind": kind,
+                        "filled": len(values), "sample": values[0], "score": score})
+    return columns
+
+
+def detect_name_column(columns):
+    """The likeliest name column, or None. Ties go to the leftmost column."""
+    best = None
+    for col in columns:
+        if col["kind"] == "name" and (best is None or col["score"] > best["score"]):
+            best = col
+    return best
+
+
+def build_records(headers, rows, key_column):
+    """One dict per certificate. Like before, the list ends at the first blank cell of the key column."""
+    index = {h: i for i, h in enumerate(headers)}
+    key = index.get(key_column)
+    records = []
+    for row in rows:
+        record = {h: (row[i] if i < len(row) else "") for h, i in index.items()}
+        if key is not None:
+            if not record[key_column]:
+                break
+        elif not any(record.values()):
+            continue
+        records.append(record)
+    return records
+
+
+def describe_page(width, height):
+    sizes = {"A4": (595.3, 841.9), "Letter": (612.0, 792.0), "A3": (841.9, 1190.6),
+             "Legal": (612.0, 1008.0), "A5": (419.5, 595.3)}
+    short, long_ = sorted((width, height))
+    orientation = "landscape" if width > height else "portrait"
+    for name, (a, b) in sizes.items():
+        if abs(short - a) < 3 and abs(long_ - b) < 3:
+            return f"{name} {orientation}"
+    return f"{width:.0f} × {height:.0f} pt · {orientation}"
+
+
+def list_bundled_fonts():
+    try:
+        return sorted(str(p) for p in FONTS_DIR.iterdir() if p.suffix.lower() in FONT_EXTS)
+    except Exception:
+        return []
+
+
+# ============================================================================
+# Text fields ("layers"): one per spreadsheet column placed on the certificate
+# ============================================================================
+
+TEXT_ALIGNS = ("left", "center", "right")
+LAYER_KEYS = ("column", "size", "color", "bold", "italic", "underline", "align", "font", "x", "y", "w", "title_case")
+# Each field is a text box: "x" is the box's centre (None = the page centre), "w" its width and "y" the
+# baseline, all in PDF points. Alignment places the text inside the box.
+DEFAULT_BOX_FRACTION = 0.7
+# Fonts usually come as a single file, so bold, italic and underline are drawn the same way in the
+# preview and in the PDF: an outline stroke for bold, a 12 degree slant for italic, a bar for underline.
+BOLD_STROKE = 0.04
+ITALIC_SLANT = math.tan(math.radians(12))
+UNDERLINE_OFFSET = 0.12
+UNDERLINE_THICKNESS = 0.05
+
+
+def new_layer(column, kind="text", like=None):
+    layer = {
+        "column": column, "size": 30 if kind == "name" else 16, "color": "#000000",
+        "bold": False, "italic": False, "underline": False, "align": "center", "font": "",
+        "x": None, "y": 300.0, "w": None, "title_case": kind == "name",
+    }
+    if like:
+        layer["color"] = like.get("color") or "#000000"
+    return layer
+
+
+def sanitize_layer(data):
+    """A layer from saved session data, or None if it's unusable."""
+    if not isinstance(data, dict) or not data.get("column"):
+        return None
+    layer = new_layer(str(data["column"]))
+    try:
+        layer["size"] = int(max(4, min(400, round(float(data.get("size", 30))))))
+    except (TypeError, ValueError):
+        pass
+    color = data.get("color")
+    if isinstance(color, str) and QColor(color).isValid():
+        layer["color"] = QColor(color).name().upper()
+    for key in ("bold", "italic", "underline", "title_case"):
+        if key in data:
+            layer[key] = bool(data[key])
+    if data.get("align") in TEXT_ALIGNS:
+        layer["align"] = data["align"]
+    font = data.get("font")
+    if isinstance(font, str) and font and os.path.exists(font):
+        layer["font"] = font
+    try:
+        layer["x"] = None if data.get("x") is None else float(data["x"])
+        layer["y"] = float(data.get("y", 300))
+        layer["w"] = None if not data.get("w") else max(10.0, float(data["w"]))
+    except (TypeError, ValueError):
+        pass
+    return layer
+
+
+def ensure_layer_box(layer, page_width):
+    """Give a text field its box once the page width is known. Fields saved before boxes existed
+    kept "x" as the point the text hung from; they get a box that leaves the text where it was."""
+    if not page_width:
+        return False
+    if layer.get("w"):
+        return True
+    default = page_width * DEFAULT_BOX_FRACTION
+    x = layer.get("x")
+    if x is None:
+        layer["w"] = round(default, 1)
+        return True
+    x = float(x)
+    align = layer.get("align", "center")
+    if align == "left":
+        w = max(20.0, min(default, page_width - x))
+        layer["x"] = round(x + w / 2.0, 1)
+    elif align == "right":
+        w = max(20.0, min(default, x))
+        layer["x"] = round(x - w / 2.0, 1)
+    else:
+        w = max(20.0, min(default, 2.0 * min(x, page_width - x)))
+    layer["w"] = round(w, 1)
+    return True
+
+
+def text_left_in_box(layer, text_width, page_width):
+    """Where the text starts (PDF points from the left) inside the field's box."""
+    centre = page_width / 2.0 if layer.get("x") is None else float(layer["x"])
+    box_w = float(layer.get("w") or page_width * DEFAULT_BOX_FRACTION)
+    align = layer.get("align", "center")
+    if align == "left":
+        return centre - box_w / 2.0
+    if align == "right":
+        return centre + box_w / 2.0 - text_width
+    return centre - text_width / 2.0
+
+
+def layer_value(layer, record):
+    if not record or not layer:
+        return ""
+    value = record.get(layer.get("column"), "") or ""
+    if value and layer.get("title_case"):
+        value = capitalize_each_word_preserving_rest(value)
+    return value
+
+
+def hex_to_rgb01(hex_color):
+    c = QColor(hex_color or "#000000")
+    if not c.isValid():
+        c = QColor("#000000")
+    return c.redF(), c.greenF(), c.blueF()
+
+
+def register_pdf_font(path):
+    name = "CG_" + hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:12]
+    if name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(name, path))
+    return name
+
+
+def draw_text_layer(can, layer, text, font_name, page_width):
+    """Draw one text field on a reportlab canvas, matching the on-screen preview."""
+    ensure_layer_box(layer, page_width)
+    size = float(layer.get("size") or 30)
+    width = pdfmetrics.stringWidth(text, font_name, size)
+    left = text_left_in_box(layer, width, page_width)
+    y = float(layer.get("y") or 0)
+    r, g, b = hex_to_rgb01(layer.get("color"))
+    can.saveState()
+    can.setFillColorRGB(r, g, b)
+    can.setStrokeColorRGB(r, g, b)
+    can.saveState()
+    can.translate(left, y)
+    if layer.get("italic"):
+        can.transform(1, 0, ITALIC_SLANT, 1, 0, 0)
+    text_obj = can.beginText(0, 0)
+    text_obj.setFont(font_name, size)
+    if layer.get("bold"):
+        can.setLineWidth(size * BOLD_STROKE)
+        can.setLineJoin(1)
+        text_obj.setTextRenderMode(2)  # fill, then stroke the outline
+    text_obj.textOut(text)
+    can.drawText(text_obj)
+    can.restoreState()
+    if layer.get("underline"):
+        thickness = max(0.5, size * UNDERLINE_THICKNESS)
+        can.rect(left, y - size * UNDERLINE_OFFSET - thickness / 2.0, width, thickness, stroke=0, fill=1)
+    can.restoreState()
+
+
+_INVALID_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_file_stem(text, fallback):
+    stem = re.sub(r"\s+", " ", _INVALID_FILENAME.sub(" ", text or "")).strip().rstrip(". ")[:150]
+    if stem.upper() in _RESERVED_NAMES:
+        stem = "_" + stem
+    return stem or fallback
+
+
+def unique_pdf_path(folder, stem, used):
+    candidate, n = stem, 2
+    while candidate.lower() in used:
+        candidate = f"{stem} ({n})"
+        n += 1
+    used.add(candidate.lower())
+    return os.path.join(folder, candidate + ".pdf")
+
+
+def load_signature_png(path):
+    """PNG bytes for a signature image or the first page of a signature PDF (transparent background)."""
+    if path.lower().endswith(".pdf"):
+        doc = fitz.open(path)
         try:
-            val_str = text
-            if self._suffix and val_str.endswith(self._suffix):
-                val_str = val_str[: -len(self._suffix)]
-            val = int(val_str) if val_str.strip() != "" else self._min
-            if self._min <= val <= self._max:
-                if val != self._value:
-                    self._value = val
-                    self.valueChanged.emit(self._value)
-        except ValueError:
-            # Revert to current value to avoid invalid display
-            self.line_edit.blockSignals(True)
-            self.line_edit.setText(f"{self._value}{self._suffix}")
-            self.line_edit.blockSignals(False)
-
-    def value(self):
-        return self._value
-
-    def setValue(self, val):
-        clamped = max(self._min, min(self._max, int(val)))
-        if clamped != self._value:
-            self._value = clamped
-            self.valueChanged.emit(self._value)
-        # Always update display text
-        self.line_edit.blockSignals(True)
-        self.line_edit.setText(f"{self._value}{self._suffix}")
-        self.line_edit.blockSignals(False)
-
-    def setRange(self, min_val, max_val):
-        self._min = int(min_val)
-        self._max = int(max_val)
-        self.setValue(self._value)
-
-    def setSuffix(self, suffix):
-        self._suffix = suffix or ""
-        self.line_edit.blockSignals(True)
-        self.line_edit.setText(f"{self._value}{self._suffix}")
-        self.line_edit.blockSignals(False)
+            pix = doc.load_page(0).get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=True)
+            return pix.tobytes("png")
+        finally:
+            doc.close()
+    with open(path, "rb") as fh:
+        return fh.read()
 
 
-class CustomZoomBar(QWidget):
-    zoom_changed = Signal(float)
-    
-    def __init__(self, initial_zoom=1.0, parent=None):
-        super().__init__(parent)
-        self.zoom_value = max(min(initial_zoom, 4.0), 0.4)  # Clamp between 0.4 and 4.0
-        self.min_zoom = 0.4
-        self.max_zoom = 4.0
-        self.dragging = False
-        self.setFixedSize(18, 100)
-        self.setMouseTracking(True)
-        
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        
-        # Draw track (thin vertical line)
-        track_x = self.width() // 2
-        track_top = 10
-        track_bottom = self.height() - 10
-        track_height = track_bottom - track_top
-        
-        painter.setPen(QPen(QColor(100, 100, 100), 2))
-        painter.drawLine(track_x, track_top, track_x, track_bottom)
-        
-        # Calculate handle position
-        zoom_ratio = (self.zoom_value - self.min_zoom) / (self.max_zoom - self.min_zoom)
-        handle_y = track_bottom - (zoom_ratio * track_height)
-        
-        # Draw handle (circle)
-        handle_radius = 8
-        handle_rect = QRect(track_x - handle_radius, int(handle_y) - handle_radius, 
-                           handle_radius * 2, handle_radius * 2)
-        
-        # Handle gradient
-        gradient_brush = QBrush(QColor(175, 122, 197))  # Purple color matching UI
-        painter.setBrush(gradient_brush)
-        painter.setPen(QPen(QColor(255, 255, 255), 2))
-        painter.drawEllipse(handle_rect)
-        
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.dragging = True
-            self.update_zoom_from_mouse(event.position().y())
-            
-    def mouseMoveEvent(self, event):
-        if self.dragging:
-            self.update_zoom_from_mouse(event.position().y())
-            
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.dragging = False
-            
-    def update_zoom_from_mouse(self, mouse_y):
-        track_top = 10
-        track_bottom = self.height() - 10
-        track_height = track_bottom - track_top
-        
-        # Clamp mouse position to track bounds
-        clamped_y = max(track_top, min(track_bottom, mouse_y))
-        
-        # Convert to zoom ratio (inverted because top = max zoom)
-        zoom_ratio = (track_bottom - clamped_y) / track_height
-        
-        # Convert to zoom value
-        new_zoom = self.min_zoom + (zoom_ratio * (self.max_zoom - self.min_zoom))
-        self.zoom_value = max(self.min_zoom, min(self.max_zoom, new_zoom))
-        
-        self.update()
-        self.zoom_changed.emit(self.zoom_value)
-        
-    def set_zoom(self, zoom):
-        self.zoom_value = max(self.min_zoom, min(self.max_zoom, zoom))
-        self.update()
+def load_signature_pixmap(path):
+    pm = QPixmap()
+    if path.lower().endswith(".pdf"):
+        pm.loadFromData(load_signature_png(path))
+    else:
+        pm.load(path)
+    return pm
 
 
 class CertificateGeneratorThread(QThread):
     progress_updated = Signal(int)
     status_updated = Signal(str)
-    finished = Signal(str)
+    completed = Signal(str, int)
     error_occurred = Signal(str)
 
-    def __init__(self, names_file_path, template_pdf_path, output_folder_path, 
-                 font_path, font_size, x_position, y_position, name_column, text_color_rgb=None):
+    def __init__(self, names_file_path, template_pdf_path, output_folder_path, layers,
+                 file_name_column=None, signatures=None):
         super().__init__()
         self.names_file_path = names_file_path
         self.template_pdf_path = template_pdf_path
         self.output_folder_path = output_folder_path
-        self.font_path = font_path
-        self.font_size = font_size
-        self.x_position = x_position
-        self.y_position = y_position
-        self.name_column = name_column
-        # Text color as floats (0..1); default black
-        try:
-            if text_color_rgb and len(text_color_rgb) == 3:
-                self.text_color_rgb = (
-                    float(text_color_rgb[0]), float(text_color_rgb[1]), float(text_color_rgb[2])
-                )
-            else:
-                self.text_color_rgb = (0.0, 0.0, 0.0)
-        except Exception:
-            self.text_color_rgb = (0.0, 0.0, 0.0)
+        self.layers = [dict(layer) for layer in (layers or [])]  # each with "font" set to a real path
+        self.file_name_column = file_name_column
+        self.signatures = [dict(sig) for sig in (signatures or [])]
 
     def run(self):
         try:
             if not self.names_file_path or not os.path.exists(self.names_file_path):
-                raise FileNotFoundError("Names file not found")
+                raise FileNotFoundError("The spreadsheet wasn't found")
             if not self.template_pdf_path or not os.path.exists(self.template_pdf_path):
-                raise FileNotFoundError("Template PDF not found")
+                raise FileNotFoundError("The template PDF wasn't found")
             if not self.output_folder_path or not os.path.isdir(self.output_folder_path):
-                raise FileNotFoundError("Output folder not found")
+                raise FileNotFoundError("The output folder wasn't found")
+            if not self.layers:
+                raise ValueError("Add at least one column to the certificate")
 
-            # Load spreadsheet (single-line to avoid any indentation ambiguity)
-            names_df = (
-                pd.read_excel(self.names_file_path)
-                if self.names_file_path.endswith(".xlsx")
-                else pd.read_csv(self.names_file_path)
-            )
+            headers, rows = read_sheet(self.names_file_path)
+            for layer in self.layers:
+                if layer["column"] not in headers:
+                    raise KeyError(f"Column '{layer['column']}' isn't in the spreadsheet any more")
+            key = self.file_name_column if self.file_name_column in headers else self.layers[0]["column"]
+            records = build_records(headers, rows, key)
+            if not records:
+                raise ValueError(f"No rows found in column '{key}'")
 
-            if self.name_column not in names_df.columns:
-                raise KeyError(f"Column '{self.name_column}' not found in sheet")
+            fonts = {}
+            for layer in self.layers:
+                path = layer.get("font")
+                if not path or not os.path.exists(path):
+                    raise FileNotFoundError(f"There's no font file for '{layer['column']}'")
+                if path not in fonts:
+                    try:
+                        fonts[path] = register_pdf_font(path)
+                    except Exception as exc:
+                        raise ValueError(f"Couldn't use the font {os.path.basename(path)}: {exc}")
 
-            # Build ordered names list from selected column until the first blank cell
-            names_series = names_df[self.name_column]
-            names_list = []
-            for cell in names_series:
-                if pd.isna(cell) or (isinstance(cell, str) and cell.strip() == ""):
-                    break  # stop at first blank cell
-                names_list.append(str(cell).strip())
-            if not names_list:
-                raise ValueError(f"No names found in column '{self.name_column}'")
+            with open(self.template_pdf_path, "rb") as fh:
+                template_bytes = fh.read()
 
-            # Register font
-            if not self.font_path or not os.path.exists(self.font_path):
-                raise FileNotFoundError("Font file not found")
-            font_name = os.path.splitext(os.path.basename(self.font_path))[0].replace(" ", "_")
-            pdfmetrics.registerFont(TTFont(font_name, self.font_path))
+            stamps = []
+            for sig in self.signatures:
+                path = sig.get("path")
+                if not path or not os.path.exists(path) or sig.get("w_pts") is None:
+                    continue
+                try:
+                    data = load_signature_png(path)
+                except Exception:
+                    continue
+                stamps.append((data, float(sig["x_pts"]), float(sig["y_pts"]),
+                               max(1.0, float(sig["w_pts"])), max(1.0, float(sig["h_pts"]))))
 
-            total = len(names_list)
-            completed = 0
+            key_layer = next((layer for layer in self.layers if layer["column"] == key), None)
+            used, total = set(), len(records)
+            for n, record in enumerate(records, 1):
+                page = PdfReader(io.BytesIO(template_bytes)).pages[0]
+                page_width = float(page.mediabox.width)
+                page_height = float(page.mediabox.height)
 
-            for raw_name in names_list:
-                name_value = capitalize_each_word_preserving_rest(raw_name)
-
-                # Fresh template per certificate to avoid cumulative merges
-                template_reader = PdfReader(open(self.template_pdf_path, "rb"))
-                template_page = template_reader.pages[0]
-                page_width = float(template_page.mediabox.width)
-                page_height = float(template_page.mediabox.height)
-
-                # Create overlay
                 packet = io.BytesIO()
                 can = canvas.Canvas(packet, pagesize=(page_width, page_height))
-                try:
-                    # Apply text color
-                    try:
-                        r, g, b = self.text_color_rgb
-                        can.setFillColorRGB(float(r), float(g), float(b))
-                    except Exception:
-                        pass
-                    can.setFont(font_name, int(self.font_size))
-                    # Use selected X (center) if provided, otherwise default to page center
-                    x_center = float(self.x_position) if self.x_position is not None else (page_width / 2.0)
-                    can.drawCentredString(x_center, int(self.y_position), name_value)
+                for data, x, y_top, w, h in stamps:
+                    # Stored as the top-left corner; PDF images are placed by their bottom-left corner
+                    x = min(max(0.0, x), max(0.0, page_width - w))
+                    y = min(max(0.0, y_top - h), max(0.0, page_height - h))
+                    can.drawImage(ImageReader(io.BytesIO(data)), x, y, width=w, height=h, mask="auto")
+                for layer in self.layers:
+                    text = layer_value(layer, record)
+                    if text:
+                        draw_text_layer(can, layer, text, fonts[layer["font"]], page_width)
+                can.save()
+                packet.seek(0)
 
-                    # Draw signatures onto the overlay if any
-                    try:
-                        for sig in getattr(self, "signatures", []):
-                            path = sig.get("path")
-                            if not path or not os.path.exists(path):
-                                continue
-                            try:
-                                if path.lower().endswith(".pdf"):
-                                    sdoc = fitz.open(path)
-                                    spage = sdoc.load_page(0)
-                                    spix = spage.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
-                                    simg = Image.open(io.BytesIO(spix.tobytes("ppm")))
-                                    buf = io.BytesIO()
-                                    simg.save(buf, format='PNG')
-                                    buf.seek(0)
-                                    img_reader = ImageReader(buf)
-                                    sw = simg.width
-                                    sh = simg.height
-                                else:
-                                    img_reader = ImageReader(path)
-                                    simg = Image.open(path)
-                                    sw, sh = simg.size
-                            except Exception:
-                                continue
-
-                            # Flexible per-axis scaling if present
-                            w_pts = sig.get("w_pts")
-                            h_pts = sig.get("h_pts")
-                            if w_pts and h_pts:
-                                target_w_pts = max(1.0, float(w_pts))
-                                target_h_pts = max(1.0, float(h_pts))
-                            else:
-                                scale_fraction = float(sig.get("scale", 0.2))
-                                target_w_pts = max(1.0, page_width * max(min(scale_fraction, 1.0), 0.02))
-                                ratio = sh / max(sw, 1)
-                                target_h_pts = max(1.0, target_w_pts * ratio)
-
-                            sx_pts = sig.get("x_pts")
-                            sy_pts = sig.get("y_pts")
-                            if sx_pts is None or sy_pts is None:
-                                sx_pts = page_width * 0.65
-                                sy_pts = page_height * 0.25
-                            # Convert preview's top-left anchor to PDF's bottom-left anchor
-                            # sy_pts is currently measured from bottom to the TOP edge; subtract image height
-                            sy_bottom_left = float(sy_pts) - float(target_h_pts)
-                            # Clamp to page bounds
-                            if sy_bottom_left < 0:
-                                sy_bottom_left = 0.0
-                            if sx_pts < 0:
-                                sx_pts = 0.0
-                            if sx_pts > page_width - target_w_pts:
-                                sx_pts = page_width - target_w_pts
-                            if sy_bottom_left > page_height - target_h_pts:
-                                sy_bottom_left = page_height - target_h_pts
-
-                            can.drawImage(
-                                img_reader,
-                                float(sx_pts),
-                                float(sy_bottom_left),
-                                width=float(target_w_pts),
-                                height=float(target_h_pts),
-                                mask='auto'
-                            )
-                    except Exception:
-                        pass
-                finally:
-                    can.save()
-                    packet.seek(0)
-
-                # Merge
-                overlay_pdf = PdfReader(packet)
+                page.merge_page(PdfReader(packet).pages[0])
                 writer = PdfWriter()
-                template_page.merge_page(overlay_pdf.pages[0])
-                writer.add_page(template_page)
+                writer.add_page(page)
+                label = layer_value(key_layer, record) if key_layer else record.get(key, "")
+                out_path = unique_pdf_path(self.output_folder_path, safe_file_stem(label, f"Certificate {n}"), used)
+                with open(out_path, "wb") as fh:
+                    writer.write(fh)
 
-                # Save
-                output_path = os.path.join(self.output_folder_path, f"{name_value}.pdf")
-                with open(output_path, "wb") as out_file:
-                    writer.write(out_file)
+                self.progress_updated.emit(int(n * 100 / total))
+                self.status_updated.emit(f"Generated {n} of {total}: {label}")
 
-                completed += 1
-                if total > 0:
-                    progress = int(completed * 100 / total)
-                    self.progress_updated.emit(progress)
-                self.status_updated.emit(f"Generated {completed}/{total}: {name_value}")
-
-            self.finished.emit(f"✅ Done. Certificates saved to: {self.output_folder_path}")
+            self.completed.emit(self.output_folder_path, total)
         except Exception as exc:
             self.error_occurred.emit(str(exc))
 
 
-class PDFPreviewDialog(QDialog):
-    def __init__(self, pdf_path, parent=None):
+# ============================================================================
+# Small widgets
+# ============================================================================
+
+class ElidedLabel(QLabel):
+    """A one-line label that ends in "…" instead of stretching its parent."""
+
+    def __init__(self, text="", parent=None):
         super().__init__(parent)
-        self.pdf_path = pdf_path
-        self.y_position = 300
-        self.preview_scale = 1.0
-        self.render_zoom = 2.0
-        self.rendered_height = None
-        
-        self.setWindowTitle("Select Y Position")
-        self.setModal(True)
-        self.resize(800, 600)
-        
-        self.setup_ui()
-        self.load_pdf()
+        self._full = text or ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(8)
+        self._refit()
 
-    def setup_ui(self):
-        layout = QVBoxLayout(self)
-        
-        # Info label
-        info_label = QLabel("Move the mouse to position the guide. Click to set Y position.")
-        info_label.setStyleSheet("padding: 8px; font-weight: bold; color: #ffffff; background-color: #2d2d2d;")
-        layout.addWidget(info_label)
-        
-        # Scroll area for PDF preview
-        self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setMinimumSize(750, 500)
-        self.scroll_area.setStyleSheet("background-color: #2d2d2d; border: 2px solid #404040;")
-        
-        self.preview_label = QLabel()
-        self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setStyleSheet("background-color: #343a40; border: 1px solid #495057;")
-        self.preview_label.setMouseTracking(True)
-        self.preview_label.mouseMoveEvent = self.on_mouse_move
-        self.preview_label.mousePressEvent = self.on_mouse_click
-        
-        self.scroll_area.setWidget(self.preview_label)
-        layout.addWidget(self.scroll_area)
+    def setText(self, text):
+        self._full = text or ""
+        self._refit()
 
-    def load_pdf(self):
-        try:
-            doc = fitz.open(self.pdf_path)
-            page = doc.load_page(0)
-            pix = page.get_pixmap(matrix=fitz.Matrix(self.render_zoom, self.render_zoom))
-            
-            img_data = pix.tobytes("ppm")
-            img = Image.open(io.BytesIO(img_data))
-            
-            # Convert PIL to QPixmap
-            img_bytes = io.BytesIO()
-            img.save(img_bytes, format='PNG')
-            img_bytes.seek(0)
-            
-            pixmap = QPixmap()
-            pixmap.loadFromData(img_bytes.getvalue())
-            
-            # Scale to fit width
-            target_width = 750
-            if pixmap.width() > target_width:
-                pixmap = pixmap.scaledToWidth(target_width, Qt.SmoothTransformation)
-            
-            self.preview_scale = pixmap.width() / (pix.width)
-            self.rendered_height = pix.height
-            self.original_pixmap = pixmap
-            
-            self.preview_label.setPixmap(pixmap)
-            self.preview_label.resize(pixmap.size())
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Preview Error", str(e))
+    def fullText(self):
+        return self._full
 
-    def on_mouse_move(self, event):
-        if not self.original_pixmap:
-            return
-            
-        # Create a copy of the original pixmap
-        pixmap = self.original_pixmap.copy()
-        painter = QPainter(pixmap)
-        
-        # Draw guide line
-        pen = QPen(Qt.black, 2)
-        painter.setPen(pen)
-        y = event.position().y()
-        painter.drawLine(0, y, pixmap.width(), y)
-        
-        # Calculate and draw Y position text
-        if self.preview_scale and self.rendered_height:
-            canvas_y = max(min(y, int(self.rendered_height * self.preview_scale)), 0)
-            rendered_y = canvas_y / self.preview_scale
-            pdf_y_points = (self.rendered_height - rendered_y) / self.render_zoom
-            
-            # Draw Y position text
-            font = QFont("Segoe UI", 12, QFont.Bold)
-            painter.setFont(font)
-            painter.setPen(QPen(Qt.black, 1))
-            text = f"Y: {int(pdf_y_points)}"
-            text_y = max(y - 15, 15)
-            text_x = pixmap.width() // 2
-            painter.drawText(text_x - 25, text_y, text)
-        
-        painter.end()
-        self.preview_label.setPixmap(pixmap)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refit()
 
-    def on_mouse_click(self, event):
-        if self.preview_scale and self.rendered_height:
-            canvas_y = max(min(event.position().y(), int(self.rendered_height * self.preview_scale)), 0)
-            rendered_y = canvas_y / self.preview_scale
-            pdf_y_points = (self.rendered_height - rendered_y) / self.render_zoom
-            self.y_position = int(pdf_y_points)
-            self.accept()
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._refit()
+
+    def _refit(self):
+        shown = self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(self.width(), 8))
+        QLabel.setText(self, shown)
+        self.setToolTip(self._full if shown != self._full else "")
 
 
-class PositionPreviewDialog(QDialog):
-    def __init__(self, pdf_path, parent=None, initial_x=None, initial_y=300):
+class ClickableFrame(QFrame):
+    clicked = Signal()
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.pdf_path = pdf_path
-        self.parent_window = parent
-        self.x_position = initial_x  # in PDF points (center anchor)
-        self.y_position = initial_y  # in PDF points
-        self.render_zoom = 2.0
-        self._pdf_width_pts = None
-        self._pdf_height_pts = None
-        self._scale_x = 1.0
-        self._scale_y = 1.0
-        self._pixmap = None
-        self._base_pixmap = None
-        self._hover_px = None
-        self._hover_py = None
-        self._snap_threshold = 8  # pixels
-        self._v_alpha = 0  # vertical guide alpha
-        self._h_alpha = 0  # horizontal guide alpha
-
-        self.setWindowTitle("Reconfigure Position")
-        self.setModal(True)
-        self.resize(900, 650)
-
-        layout = QVBoxLayout(self)
-        info = QLabel("Move to place the name. Click to set X/Y. Center snapping guides will appear.")
-        info.setStyleSheet("padding: 8px; font-weight: bold; color: #ffffff; background-color: #2d2d2d;")
-        layout.addWidget(info)
-
-        self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setStyleSheet("background-color: #2d2d2d; border: 2px solid #404040;")
-        self.preview_label = QLabel()
-        self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setStyleSheet("background-color: #343a40; border: 1px solid #495057;")
-        self.preview_label.setMouseTracking(True)
-        self.preview_label.mouseMoveEvent = self.on_mouse_move
-        self.preview_label.mousePressEvent = self.on_mouse_click
-        self.preview_label.setCursor(Qt.SizeAllCursor)
-        self.scroll_area.setWidget(self.preview_label)
-        layout.addWidget(self.scroll_area)
-
-        self._load_pdf()
-
-    def _load_pdf(self):
-        try:
-            doc = fitz.open(self.pdf_path)
-            page = doc.load_page(0)
-            self._pdf_width_pts = float(page.rect.width)
-            self._pdf_height_pts = float(page.rect.height)
-            pix = page.get_pixmap(matrix=fitz.Matrix(self.render_zoom, self.render_zoom))
-
-            img_data = pix.tobytes("ppm")
-            img = Image.open(io.BytesIO(img_data))
-            img_bytes = io.BytesIO()
-            img.save(img_bytes, format='PNG')
-            img_bytes.seek(0)
-            qpix = QPixmap()
-            qpix.loadFromData(img_bytes.getvalue())
-
-            # Fit width to 820px for dialog
-            target_width = 820
-            if qpix.width() > target_width:
-                qpix = qpix.scaledToWidth(target_width, Qt.SmoothTransformation)
-
-            self._base_pixmap = qpix
-            self._scale_x = self._base_pixmap.width() / max(self._pdf_width_pts, 1.0)
-            self._scale_y = self._base_pixmap.height() / max(self._pdf_height_pts, 1.0)
-
-            # Default hover to initial position (center if None)
-            if self.x_position is None:
-                hx = self._base_pixmap.width() // 2
-            else:
-                hx = int(self.x_position * self._scale_x)
-            hy = self._base_pixmap.height() - int(self.y_position * self._scale_y)
-            self._hover_px, self._hover_py = hx, hy
-
-            self._redraw()
-        except Exception as e:
-            QMessageBox.critical(self, "Preview Error", str(e))
-
-    def _redraw(self):
-        if self._base_pixmap is None:
-            return
-        pixmap = self._base_pixmap.copy()
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        # Guides (center lines) with fade alpha
-        guide_color = QColor("#7B2CBF")
-        # vertical
-        if self._v_alpha > 0:
-            pen_v = QPen(guide_color, 2)
-            guide_color.setAlpha(self._v_alpha)
-            pen_v.setColor(guide_color)
-            painter.setPen(pen_v)
-            cx = pixmap.width() // 2
-            painter.drawLine(cx, 0, cx, pixmap.height())
-        # horizontal
-        guide_color = QColor("#7B2CBF")
-        if self._h_alpha > 0:
-            pen_h = QPen(guide_color, 2)
-            guide_color.setAlpha(self._h_alpha)
-            pen_h.setColor(guide_color)
-            painter.setPen(pen_h)
-            cy = pixmap.height() // 2
-            painter.drawLine(0, cy, pixmap.width(), cy)
-
-        # Name preview attached to cursor at ~60% opacity
-        try:
-            name_text = None
-            if getattr(self.parent_window, "preview_names", None):
-                if 0 <= self.parent_window.preview_index < len(self.parent_window.preview_names):
-                    name_text = self.parent_window.preview_names[self.parent_window.preview_index]
-            if not name_text:
-                name_text = "Sample Name"
-            name_text = capitalize_each_word_preserving_rest(str(name_text))
-
-            # Use neutral font for position preview (not user-selected font)
-            font_family = "Arial"  # Always use Arial for clean, consistent preview
-            font = QFont(font_family)
-            preview_font_px = max(int(self.parent_window.font_size * self._scale_y), 1)
-            font.setPixelSize(preview_font_px)
-            painter.setFont(font)
-            # Semi-transparent black text
-            painter.setPen(QPen(Qt.black, 2))
-            painter.setOpacity(0.6)
-
-            # Centered horizontally around hover x
-            text_rect = painter.fontMetrics().boundingRect(name_text)
-            draw_x = int(self._hover_px - text_rect.width() // 2)
-            draw_y = int(self._hover_py)
-            painter.drawText(draw_x, draw_y, name_text)
-            painter.setOpacity(1.0)
-
-            # Coordinate bubble near cursor (below it)
-            coord_text = f"X: {int(self._hover_px / self._scale_x)}  Y: {int((pixmap.height()-self._hover_py)/self._scale_y)}"
-            metrics = painter.fontMetrics()
-            bubble_w = metrics.horizontalAdvance(coord_text) + 12
-            bubble_h = metrics.height() + 6
-            bubble_x = min(max(self._hover_px + 10, 6), pixmap.width() - bubble_w - 6)
-            bubble_y = min(max(self._hover_py + 12, 6), pixmap.height() - bubble_h - 6)
-            painter.setBrush(QColor(0, 0, 0, 150))
-            painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(QRect(int(bubble_x), int(bubble_y), int(bubble_w), int(bubble_h)), 6, 6)
-            painter.setPen(QPen(Qt.white))
-            painter.drawText(int(bubble_x + 6), int(bubble_y + bubble_h - 6), coord_text)
-        except Exception:
-            pass
-
-        painter.end()
-        self._pixmap = pixmap
-        self.preview_label.setPixmap(self._pixmap)
-        self.preview_label.resize(self._pixmap.size())
-
-    def on_mouse_move(self, event):
-        if not self._base_pixmap:
-            return
-        pt = event.position()
-        x = max(0, min(self._base_pixmap.width(), int(pt.x())))
-        y = max(0, min(self._base_pixmap.height(), int(pt.y())))
-
-        # Snapping to center lines
-        cx = self._base_pixmap.width() // 2
-        cy = self._base_pixmap.height() // 2
-        target_v = 0
-        target_h = 0
-        if abs(x - cx) <= self._snap_threshold:
-            x = cx
-            target_v = 200
-        if abs(y - cy) <= self._snap_threshold:
-            y = cy
-            target_h = 200
-        # Smooth fade towards target alpha
-        self._v_alpha += (target_v - self._v_alpha) * 0.3
-        self._h_alpha += (target_h - self._h_alpha) * 0.3
-        self._v_alpha = int(max(0, min(255, self._v_alpha)))
-        self._h_alpha = int(max(0, min(255, self._h_alpha)))
-
-        self._hover_px, self._hover_py = x, y
-        self._redraw()
-
-    def on_mouse_click(self, event):
-        if not self._base_pixmap:
-            return
-        if event.button() == Qt.LeftButton:
-            # Convert to PDF points; X is center anchor
-            pdf_x = self._hover_px / self._scale_x
-            pdf_y = (self._base_pixmap.height() - self._hover_py) / self._scale_y
-            self.x_position = float(pdf_x)
-            self.y_position = float(pdf_y)
-            self.accept()
-
-
-class SignaturePositionDialog(QDialog):
-    def __init__(self, pdf_path, parent, sig_entry):
-        super().__init__(parent)
-        self.pdf_path = pdf_path
-        self.parent_window = parent
-        self.sig_entry = sig_entry
-        self.render_zoom = 2.0
-        self._pdf_width_pts = None
-        self._pdf_height_pts = None
-        self._scale_x = 1.0
-        self._scale_y = 1.0
-        self._pixmap = None
-        self._base_pixmap = None
-        self._hover_px = None
-        self._hover_py = None
-        self._dragging = False
-        
-        # Enhanced placement and resizing state
-        self._placement_mode = True  # True = cursor follows, False = placed with resize box
-        self._resize_mode = False
-        self._resize_handle = None  # Which handle is being dragged
-        self._resize_start_pos = None
-        self._resize_start_rect = None
-        self._placed_rect = None  # QRect of placed signature
-        self._resize_handles = []  # List of handle rects
-        self._hover_handle = None  # Which handle is being hovered
-        # Slight hit-test offset for handles (align visual vs hotspot)
-        self._handle_hit_offset = QPoint(26, 7)
-        # Visual-only draw offset (shift indicator circles without changing hits)
-        self._handle_draw_offset = QPoint(-25, -7)
-        # Active handle offset used to compute consistent drag deltas
-        self._active_handle_offset = QPoint(0, 0)
-        # Confirm button hit-offset (move hitbox without moving the drawn button)
-        self._confirm_hit_offset = QPoint(self._handle_hit_offset.x(), self._handle_hit_offset.y())
-        
-        # Confirm button state
-        self._confirm_btn_rect = None
-        self._confirm_btn_hover = False
-        
-        # Moving state (dragging inside the placed rectangle)
-        self._moving_mode = False
-        self._move_start_pos = None
-        self._move_start_rect = None
-
-        self.setWindowTitle("Position Signature")
-        self.setModal(True)
-        self.resize(900, 650)
-
-        layout = QVBoxLayout(self)
-        info = QLabel("Click to place the signature, then resize with handles and confirm.")
-        info.setStyleSheet("padding: 8px; font-weight: bold; color: #ffffff; background-color: #2d2d2d;")
-        layout.addWidget(info)
-
-        # Size slider removed for signature dialog per request
-
-        self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setStyleSheet("background-color: #2d2d2d; border: 2px solid #404040;")
-        self.preview_label = QLabel()
-        self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setStyleSheet("background-color: #343a40; border: 1px solid #495057;")
-        self.preview_label.setMouseTracking(True)
-        self.preview_label.mouseMoveEvent = self.on_mouse_move
-        self.preview_label.mousePressEvent = self.on_mouse_click
-        self.preview_label.mouseReleaseEvent = self.mouseReleaseEvent
-        self.preview_label.setCursor(Qt.SizeAllCursor)
-        self.scroll_area.setWidget(self.preview_label)
-        layout.addWidget(self.scroll_area, 1)
-
-        self._load_pdf()
-
-    def _load_pdf(self):
-        try:
-            doc = fitz.open(self.pdf_path)
-            page = doc.load_page(0)
-            self._pdf_width_pts = float(page.rect.width)
-            self._pdf_height_pts = float(page.rect.height)
-            pix = page.get_pixmap(matrix=fitz.Matrix(self.render_zoom, self.render_zoom))
-
-            img_data = pix.tobytes("ppm")
-            img = Image.open(io.BytesIO(img_data))
-            buf = io.BytesIO()
-            img.save(buf, format='PNG')
-            buf.seek(0)
-            base = QPixmap()
-            base.loadFromData(buf.getvalue())
-            # Fit width to 820px for dialog
-            target_width = 820
-            if base.width() > target_width:
-                base = base.scaledToWidth(target_width, Qt.SmoothTransformation)
-
-            self._base_pixmap = base
-            self._scale_x = self._base_pixmap.width() / max(self._pdf_width_pts, 1.0)
-            self._scale_y = self._base_pixmap.height() / max(self._pdf_height_pts, 1.0)
-            # Compute current signature pixel size for centering calculations
-            spix = self.sig_entry.get("pixmap")
-            target_w_px = 0
-            target_h_px = 0
-            try:
-                if spix and not spix.isNull():
-                    # Prefer saved per-axis sizes if present for flexible scaling
-                    w_pts = self.sig_entry.get("w_pts")
-                    h_pts = self.sig_entry.get("h_pts")
-                    if w_pts and h_pts:
-                        target_w_px = max(1, int(float(w_pts) * self._scale_x))
-                        target_h_px = max(1, int(float(h_pts) * self._scale_y))
-                    else:
-                        scale_fraction = float(self.sig_entry.get("scale", 0.2))
-                        target_w_px = int(self._base_pixmap.width() * max(min(scale_fraction, 1.0), 0.02))
-                        ratio = spix.height() / max(spix.width(), 1)
-                        target_h_px = max(1, int(target_w_px * ratio))
-            except Exception:
-                pass
-            # Default placement if not set; hover is the CENTER of the signature
-            if self.sig_entry.get("x_pts") is None or self.sig_entry.get("y_pts") is None:
-                hx = int(self._base_pixmap.width() * 0.65)
-                hy = int(self._base_pixmap.height() * 0.25)
-            else:
-                # Convert saved top-left PDF pts and size to placed rect and center
-                top_left_x_px = int(float(self.sig_entry["x_pts"]) * self._scale_x)
-                top_left_y_px = self._base_pixmap.height() - int(float(self.sig_entry["y_pts"]) * self._scale_y)
-                hx = int(top_left_x_px + (target_w_px / 2))
-                hy = int(top_left_y_px + (target_h_px / 2))
-                # If saved sizes exist, start in resize mode with placed rect
-                if self.sig_entry.get("w_pts") and self.sig_entry.get("h_pts"):
-                    self._placed_rect = QRect(top_left_x_px, top_left_y_px, int(target_w_px), int(target_h_px))
-                    self._placement_mode = False
-            self._hover_px, self._hover_py = hx, hy
-            self._redraw()
-        except Exception as e:
-            QMessageBox.critical(self, "Signature", f"Error loading preview: {e}")
-
-    # Size slider removed; keep method for backward compatibility if referenced
-    def _on_size_changed(self, value):
-        self.sig_entry["scale"] = max(0.05, min(1.0, value / 100.0))
-        self._redraw()
-
-    def _redraw(self):
-        if self._base_pixmap is None:
-            return
-        pixmap = self._base_pixmap.copy()
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
-        
-        try:
-            spix = self.sig_entry.get("pixmap")
-            if spix and not spix.isNull():
-                if self._placement_mode:
-                    # Original behavior: signature follows cursor
-                    scale_fraction = float(self.sig_entry.get("scale", 0.2))
-                    target_w = int(pixmap.width() * max(min(scale_fraction, 1.0), 0.02))
-                    ratio = spix.height() / max(spix.width(), 1)
-                    target_h = max(1, int(target_w * ratio))
-                    spix_scaled = spix.scaled(target_w, target_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    draw_x = int(self._hover_px - (spix_scaled.width() / 2))
-                    draw_y = int(self._hover_py - (spix_scaled.height() / 2))
-                    painter.drawPixmap(draw_x, draw_y, spix_scaled)
-                else:
-                    # Resize mode: signature is placed with resize handles
-                    if self._placed_rect:
-                        spix_scaled = spix.scaled(self._placed_rect.width(), self._placed_rect.height(), 
-                                                Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-                        painter.drawPixmap(self._placed_rect.topLeft(), spix_scaled)
-                        
-                        # Draw resize handles and bounding box
-                        self._draw_resize_ui(painter)
-        except Exception:
-            pass
-        
-        painter.end()
-        self._pixmap = pixmap
-        self.preview_label.setPixmap(self._pixmap)
-        self.preview_label.resize(self._pixmap.size())
-
-    def _draw_resize_ui(self, painter):
-        """Draw the resize handles, bounding box, and confirm button."""
-        if not self._placed_rect:
-            return
-            
-        rect = self._placed_rect
-        handle_diameter = 14  # hitbox 12–16px; use 14
-        handle_radius = handle_diameter // 2
-        
-        # Clear previous handles (stored without offset; offset applied for draw/hit)
-        self._resize_handles = []
-        
-        # Draw bounding box
-        box_pen = QPen(QColor(255, 255, 255, 200), 2)
-        if self._hover_handle is not None or self._resize_mode:
-            box_pen.setColor(QColor("#7B2CBF"))
-        painter.setPen(box_pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawRect(rect)
-        
-        # Calculate handle positions (centers)
-        handles = [
-            ("nw", rect.topLeft()),
-            ("ne", rect.topRight()),
-            ("sw", rect.bottomLeft()),
-            ("se", rect.bottomRight()),
-            ("n", QPoint(rect.center().x(), rect.top())),
-            ("s", QPoint(rect.center().x(), rect.bottom())),
-            ("w", QPoint(rect.left(), rect.center().y())),
-            ("e", QPoint(rect.right(), rect.center().y())),
-        ]
-        
-        # Draw circular handles and store hit rects
-        for i, (handle_type, pos) in enumerate(handles):
-            # Base hit rect (no offset stored)
-            base_rect = QRect(pos.x() - handle_radius, pos.y() - handle_radius,
-                              handle_diameter, handle_diameter)
-            self._resize_handles.append((handle_type, base_rect))
-
-            # Draw rect uses hit offset + visual draw offset (hitboxes unchanged)
-            draw_rect = QRect(base_rect)
-            dx = int(self._handle_hit_offset.x() + self._handle_draw_offset.x())
-            dy = int(self._handle_hit_offset.y() + self._handle_draw_offset.y())
-            draw_rect.translate(dx, dy)
-            
-            # Hover glow
-            if self._hover_handle == i:
-                glow_color = QColor("#7B2CBF")
-                glow_color.setAlpha(120)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(glow_color))
-                glow_rect = QRect(draw_rect.adjusted(-2, -2, 2, 2))
-                painter.drawEllipse(glow_rect)
-            
-            # Handle fill
-            handle_color = QColor("#7B2CBF")
-            painter.setPen(QPen(QColor(255, 255, 255, 220), 1))
-            painter.setBrush(QBrush(handle_color))
-            painter.drawEllipse(draw_rect)
-        
-        # Draw confirm button
-        btn_width = 90
-        btn_height = 30
-        btn_x = rect.center().x() - btn_width // 2
-        btn_y = rect.bottom() + 15
-        
-        self._confirm_btn_rect = QRect(btn_x, btn_y, btn_width, btn_height)
-        
-        # Button styling
-        if self._confirm_btn_hover:
-            btn_color = QColor("#9b59b6")
-            text_color = QColor(255, 255, 255)
-        else:
-            btn_color = QColor("#7B2CBF")
-            text_color = QColor(240, 240, 240)
-            
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(btn_color))
-        painter.drawRoundedRect(self._confirm_btn_rect, 6, 6)
-        
-        # Button text
-        painter.setPen(QPen(text_color))
-        font = QFont("Segoe UI", 10, QFont.Bold)
-        painter.setFont(font)
-        painter.drawText(self._confirm_btn_rect, Qt.AlignCenter, "Confirm")
-
-    def on_mouse_move(self, event):
-        if not self._base_pixmap:
-            return
-        pt = event.position()
-        x = max(0, min(self._base_pixmap.width(), int(pt.x())))
-        y = max(0, min(self._base_pixmap.height(), int(pt.y())))
-        
-        if self._placement_mode:
-            # Original behavior: signature follows cursor
-            self._hover_px, self._hover_py = x, y
-            self._redraw()
-        elif self._resize_mode and self._resize_handle is not None:
-            # Handle resize dragging
-            self._handle_resize_drag(QPoint(x, y))
-        else:
-            # Move or hover/confirm
-            if getattr(self, "_moving_mode", False) and getattr(self, "_move_start_rect", None) is not None:
-                self._handle_move_drag(QPoint(x, y))
-            else:
-                # Check for handle hover and confirm button hover
-                self._update_hover_state(QPoint(x, y))
-
-    def on_mouse_click(self, event):
-        if not self._base_pixmap:
-            return
-        if event.button() == Qt.LeftButton:
-            pt = event.position()
-            x = max(0, min(self._base_pixmap.width(), int(pt.x())))
-            y = max(0, min(self._base_pixmap.height(), int(pt.y())))
-            
-            if self._placement_mode:
-                # Place the signature and switch to resize mode
-                self._place_signature(QPoint(x, y))
-            elif self._confirm_btn_rect and QRect(self._confirm_btn_rect).translated(self._confirm_hit_offset).contains(QPoint(x, y)):
-                # Confirm button clicked - finalize placement
-                self._confirm_placement()
-            else:
-                # Try starting a resize; if not, start moving when inside rect
-                pos = QPoint(x, y)
-                if not self._start_resize(pos):
-                    if self._placed_rect and self._placed_rect.contains(pos):
-                        self._moving_mode = True
-                        self._move_start_pos = pos
-                        self._move_start_rect = QRect(self._placed_rect)
-                        try:
-                            self.preview_label.setCursor(Qt.ClosedHandCursor)
-                        except Exception:
-                            pass
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self._pressed = False
 
     def mousePressEvent(self, event):
-        """Handle mouse press for resize operations."""
-        if event.button() == Qt.LeftButton and not self._placement_mode:
-            pt = event.position()
-            x = max(0, min(self._base_pixmap.width(), int(pt.x())))
-            y = max(0, min(self._base_pixmap.height(), int(pt.y())))
-            pos = QPoint(x, y)
-            # Try to start resizing first; if not, try moving inside rect
-            if not self._start_resize(pos):
-                if self._placed_rect and self._placed_rect.contains(pos):
-                    self._moving_mode = True
-                    self._move_start_pos = pos
-                    self._move_start_rect = QRect(self._placed_rect)
-                    self.preview_label.setCursor(Qt.ClosedHandCursor)
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
-        """Handle mouse release to end resize operations."""
+        was_pressed, self._pressed = self._pressed, False
+        if event.button() == Qt.LeftButton and was_pressed and self.rect().contains(event.position().toPoint()):
+            event.accept()
+            self.clicked.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class Section(QFrame):
+    """A titled block of the side panel, divided from the next one by a hairline."""
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.setObjectName("section")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(6)
+        self.head = QHBoxLayout()
+        self.head.setContentsMargins(4, 0, 0, 0)
+        self.head.setSpacing(6)
+        title_lbl = QLabel(title.upper())
+        title_lbl.setObjectName("sectionTitle")
+        self.head.addWidget(title_lbl)
+        self.count = QLabel("")
+        self.count.setObjectName("sectionCount")
+        self.head.addWidget(self.count)
+        self.head.addStretch(1)
+        outer.addLayout(self.head)
+        self.body = QVBoxLayout()
+        self.body.setSpacing(2)
+        outer.addLayout(self.body)
+
+    def add_action(self, text, slot, tip=""):
+        btn = QPushButton(text)
+        btn.setObjectName("link")
+        btn.setIcon(make_icon("plus", C["text2"], 13, stroke=2.2))
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(tip)
+        btn.clicked.connect(lambda: slot())
+        self.head.addWidget(btn)
+        return btn
+
+
+class FileRow(ClickableFrame):
+    """A file slot: icon, file name, details and a Choose/Change button."""
+
+    def __init__(self, icon_name, placeholder, empty_meta, parent=None):
+        super().__init__(parent)
+        self.setObjectName("fileRow")
+        self._placeholder = placeholder
+        self._empty_meta = empty_meta
+        self._meta = empty_meta
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 6, 6)
+        lay.setSpacing(10)
+        self.icon = QLabel()
+        self.icon.setFixedSize(20, 20)
+        self.icon.setAlignment(Qt.AlignCenter)
+        self.icon.setPixmap(icon_pixmap(icon_name, C["text2"], 16))
+        lay.addWidget(self.icon)
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        self.title = ElidedLabel()
+        self.title.setObjectName("fileTitle")
+        self.meta = ElidedLabel()
+        self.meta.setObjectName("fileMeta")
+        col.addWidget(self.title)
+        col.addWidget(self.meta)
+        lay.addLayout(col, 1)
+        self.button = QPushButton("Choose")
+        self.button.setObjectName("link")
+        self.button.setCursor(Qt.PointingHandCursor)
+        self.button.clicked.connect(lambda: self.clicked.emit())
+        lay.addWidget(self.button)
+        self.set_empty()
+
+    def set_file(self, title, meta=""):
+        set_prop(self.title, "empty", False)
+        self.title.setText(title)
+        self._meta = meta
+        self.button.setText("Change")
+        self.set_error(False)
+
+    def set_empty(self):
+        set_prop(self.title, "empty", True)
+        self.title.setText(self._placeholder)
+        self._meta = self._empty_meta
+        self.button.setText("Choose")
+        self.set_error(False)
+
+    def set_error(self, on, message="Required"):
+        set_prop(self, "error", bool(on))
+        set_prop(self.meta, "error", bool(on))
+        self.meta.setText(message if on else self._meta)
+
+
+class LayerRow(ClickableFrame):
+    """One text field in the side panel. The sample line is drawn in the field's own style."""
+    hovered = Signal(bool)
+
+    def __init__(self, layer, parent=None):
+        super().__init__(parent)
+        self.layer = layer
+        self.setObjectName("layerRow")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 6, 6)
+        lay.setSpacing(10)
+        self.badge = QLabel()
+        self.badge.setObjectName("letterBadge")
+        self.badge.setFixedSize(18, 18)
+        self.badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.badge, 0, Qt.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        self.title = ElidedLabel()
+        self.title.setObjectName("layerTitle")
+        self.sample = ElidedLabel()
+        col.addWidget(self.title)
+        col.addWidget(self.sample)
+        lay.addLayout(col, 1)
+        self.dot = QLabel()
+        self.dot.setFixedSize(10, 10)
+        lay.addWidget(self.dot, 0, Qt.AlignVCenter)
+        self.size_lbl = QLabel()
+        self.size_lbl.setObjectName("sizeText")
+        self.size_lbl.setMinimumWidth(34)
+        self.size_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.size_lbl)
+        chev = QLabel()
+        chev.setPixmap(icon_pixmap("chevronRight", C["text3"], 12))
+        lay.addWidget(chev)
+        self.setToolTip("Click to style it · drag it on the preview to move it")
+
+    def refresh(self, column_letter_text, sample, family, detected=False):
+        layer = self.layer
+        self.badge.setText(column_letter_text or "·")
+        set_prop(self.badge, "detected", bool(detected))
+        self.badge.setToolTip("Detected as the name column" if detected else "")
+        self.title.setText(layer["column"])
+        colour = layer.get("color") or "#000000"
+        # Dark ink would vanish on the dark panel: the dot always shows the real colour
+        shown = colour if sample and colour_luminance(colour) > 0.3 else C["text"] if sample else C["text3"]
+        family_css = f'font-family: "{family}"; ' if family else ""
+        self.sample.setStyleSheet(
+            f"{family_css}font-size: 13px; color: {shown}; "
+            f"font-weight: {'bold' if layer.get('bold') else 'normal'}; "
+            f"font-style: {'italic' if layer.get('italic') else 'normal'}; "
+            f"text-decoration: {'underline' if layer.get('underline') else 'none'};")
+        self.sample.setText(sample or "Empty in this row")
+        self.dot.setStyleSheet(f"background: {colour}; border-radius: 5px; border: 1px solid rgba(255,255,255,70);")
+        self.size_lbl.setText(f"{int(layer.get('size') or 0)} pt")
+
+    def enterEvent(self, event):
+        self.hovered.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered.emit(False)
+        super().leaveEvent(event)
+
+
+class SignatureChip(ClickableFrame):
+    remove_clicked = Signal()
+
+    def __init__(self, sig, parent=None):
+        super().__init__(parent)
+        self.sig = sig
+        self.setObjectName("sigChip")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 4, 6)
+        lay.setSpacing(10)
+        thumb = QLabel()
+        thumb.setObjectName("sigThumb")
+        thumb.setFixedSize(38, 26)
+        thumb.setAlignment(Qt.AlignCenter)
+        pm = sig.get("pixmap")
+        if pm is not None and not pm.isNull():
+            dpr = ui_dpr()
+            scaled = pm.scaled(int(34 * dpr), int(22 * dpr), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            scaled.setDevicePixelRatio(dpr)
+            thumb.setPixmap(scaled)
+        lay.addWidget(thumb)
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        name = ElidedLabel(os.path.basename(sig.get("path", "")))
+        name.setObjectName("fileTitle")
+        meta = QLabel("Drag to move · corners resize")
+        meta.setObjectName("sigMeta")
+        col.addWidget(name)
+        col.addWidget(meta)
+        lay.addLayout(col, 1)
+        remove = QToolButton()
+        remove.setIcon(make_icon("x", C["text3"], 13))
+        remove.setFixedSize(24, 24)
+        remove.setToolTip("Remove (select it and press Delete)")
+        remove.setCursor(Qt.PointingHandCursor)
+        remove.clicked.connect(lambda: self.remove_clicked.emit())
+        lay.addWidget(remove)
+
+
+class PickerButton(QPushButton):
+    """A button that looks like a drop-down: text on the left, chevron on the right."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(parent)
+        self.setObjectName("picker")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._full = ""
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 7, 0)
+        lay.addStretch(1)
+        chev = QLabel()
+        chev.setPixmap(icon_pixmap("chevronDown", C["text3"], 13))
+        chev.setAttribute(Qt.WA_TransparentForMouseEvents)
+        lay.addWidget(chev)
+        self.setText(text)
+
+    def setText(self, text):
+        self._full = text or ""
+        self.setToolTip(self._full)
+        self._refit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refit()
+
+    def _refit(self):
+        width = max(24, self.width() - 40)
+        QPushButton.setText(self, self.fontMetrics().elidedText(self._full, Qt.ElideRight, width))
+
+
+class ColorSwatch(QAbstractButton):
+    """A round colour dot. The custom one shows a colour wheel ring around the chosen colour."""
+
+    def __init__(self, color=None, custom=False, parent=None):
+        super().__init__(parent)
+        self.color = QColor(color) if color else QColor()
+        self.custom = custom
+        self.setCheckable(True)
+        self.setFixedSize(24, 24)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        outer = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        dot = QRectF(self.rect()).adjusted(5, 5, -5, -5)
+        if self.isChecked():
+            p.setPen(QPen(QColor(C["accent_line"]), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(outer)
+        elif self.underMouse():
+            p.setPen(QPen(QColor(255, 255, 255, 70), 1.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(outer)
+        if self.custom:
+            wheel = QConicalGradient(dot.center(), 90)
+            for stop, colour in ((0.0, "#FF5E5E"), (0.17, "#FFC94D"), (0.33, "#7BE36B"), (0.5, "#4DD8FF"),
+                                 (0.67, "#5E7BFF"), (0.83, "#D45EFF"), (1.0, "#FF5E5E")):
+                wheel.setColorAt(stop, QColor(colour))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(wheel))
+            p.drawEllipse(dot)
+            p.setBrush(self.color if self.color.isValid() else QColor(C["panel"]))
+            p.drawEllipse(dot.adjusted(4, 4, -4, -4))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 55), 1))
+            p.setBrush(self.color)
+            p.drawEllipse(dot)
+
+
+class FloatPill(QFrame):
+    """A small floating toolbar laid over the preview."""
+    SH = 8
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(self.SH + 4, self.SH + 2, self.SH + 4, self.SH + 4)
+        self.lay.setSpacing(2)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        body = QRectF(self.rect()).adjusted(self.SH, self.SH - 1, -self.SH, -self.SH - 1)
+        paint_soft_shadow(p, body, 6, layers=6, alpha=22, dy=2)
+        p.setPen(QPen(QColor(255, 255, 255, 26), 1))
+        p.setBrush(QColor(C["panel"]))
+        p.drawRoundedRect(body, 6, 6)
+
+
+class ColumnMenuItem(QFrame):
+    """A row in the "Add" menu: column letter, header, a sample value and the detected kind."""
+
+    def __init__(self, info, on_pick, parent=None):
+        super().__init__(parent)
+        self.setObjectName("menuItem")
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedWidth(280)
+        self._on_pick = on_pick
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 5, 10, 5)
+        lay.setSpacing(10)
+        badge = QLabel(info["letter"])
+        badge.setObjectName("letterBadge")
+        badge.setFixedSize(18, 18)
+        badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(badge)
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        title = ElidedLabel(info["header"])
+        title.setObjectName("menuTitle")
+        sample = ElidedLabel(info["sample"])
+        sample.setObjectName("menuSample")
+        col.addWidget(title)
+        col.addWidget(sample)
+        lay.addLayout(col, 1)
+        kind = QLabel(KIND_LABELS.get(info["kind"], "Text").upper())
+        kind.setObjectName("kindTag")
+        kind.setProperty("kind", info["kind"])
+        lay.addWidget(kind)
+
+    def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            if self._resize_mode:
-                self._resize_mode = False
-                self._resize_handle = None
-                self.preview_label.unsetCursor()
-            if getattr(self, "_moving_mode", False):
-                self._moving_mode = False
-                self._move_start_pos = None
-                self._move_start_rect = None
-                self.preview_label.unsetCursor()
-            self._redraw()
+            self._on_pick()
 
-    def _place_signature(self, pos):
-        """Place the signature at the given position and switch to resize mode."""
+
+# ============================================================================
+# The style popover: opens beside a text field in the side panel
+# ============================================================================
+
+class StylePopover(QWidget):
+    SH = 16     # room around the card for its shadow
+    NUB = 7     # the small arrow pointing at the field it styles
+    BODY_W = 318
+
+    def __init__(self, app, parent):
+        super().__init__(parent)
+        self.app = app
+        self.layer = None
+        self._loading = False
+        self._nub_y = 40
+        self.setFixedWidth(self.BODY_W + 2 * self.SH)
+        self.hide()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(self.SH + 14, self.SH - 4 + 12, self.SH + 14, self.SH + 4 + 10)
+        outer.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.badge = QLabel()
+        self.badge.setObjectName("letterBadge")
+        self.badge.setFixedSize(20, 20)
+        self.badge.setAlignment(Qt.AlignCenter)
+        head.addWidget(self.badge, 0, Qt.AlignTop)
+        titles = QVBoxLayout()
+        titles.setSpacing(0)
+        self.title = ElidedLabel()
+        self.title.setObjectName("popTitle")
+        self.subtitle = ElidedLabel()
+        self.subtitle.setObjectName("popSub")
+        titles.addWidget(self.title)
+        titles.addWidget(self.subtitle)
+        head.addLayout(titles, 1)
+        self.kind = QLabel()
+        self.kind.setObjectName("kindTag")
+        head.addWidget(self.kind, 0, Qt.AlignTop)
+        close = QToolButton()
+        close.setIcon(make_icon("x", C["text3"], 14))
+        close.setFixedSize(22, 22)
+        close.setToolTip("Close (Esc)")
+        close.clicked.connect(self.app.close_popover)
+        head.addWidget(close, 0, Qt.AlignTop)
+        outer.addLayout(head)
+        outer.addWidget(self._line())
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        grid.setColumnMinimumWidth(0, 50)
+
+        # Size
+        self.size_slider = QSlider(Qt.Horizontal)
+        self.size_slider.setRange(6, 160)
+        self.size_slider.valueChanged.connect(self._on_slider)
+        self.size_spin = QSpinBox()
+        self.size_spin.setObjectName("field")
+        self.size_spin.setRange(4, 400)
+        self.size_spin.setSuffix(" pt")
+        self.size_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.size_spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.size_spin.setFixedWidth(58)
+        self.size_spin.valueChanged.connect(self._on_spin)
+        size_row = QHBoxLayout()
+        size_row.setSpacing(10)
+        size_row.addWidget(self.size_slider, 1)
+        size_row.addWidget(self.size_spin)
+        grid.addWidget(self._label("Size"), 0, 0)
+        grid.addLayout(size_row, 0, 1)
+
+        # Style toggles, then alignment inside the text box
+        style_row = QHBoxLayout()
+        style_row.setSpacing(2)
+        self.bold_btn = self._toggle("bold", "Bold")
+        self.italic_btn = self._toggle("italic", "Italic")
+        self.underline_btn = self._toggle("underline", "Underline")
+        self.case_btn = self._toggle("case", "Capitalize Each Word")
+        for key, btn in (("bold", self.bold_btn), ("italic", self.italic_btn),
+                         ("underline", self.underline_btn), ("title_case", self.case_btn)):
+            btn.toggled.connect(lambda on, k=key: self._set(k, bool(on)))
+            style_row.addWidget(btn)
+        style_row.addStretch(1)
+        segment = QFrame()
+        segment.setObjectName("segment")
+        seg_lay = QHBoxLayout(segment)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(1)
+        self.align_group = QButtonGroup(self)
+        self.align_group.setExclusive(True)
+        self.align_btns = {}
+        for align, icon, tip in (("left", "alignLeft", "Align left in the box"),
+                                 ("center", "alignCenter", "Center in the box"),
+                                 ("right", "alignRight", "Align right in the box")):
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setIcon(make_icon(icon, C["text2"], 14, on_color="#FFFFFF", stroke=2))
+            b.setFixedSize(26, 22)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, a=align: self._on_align(a))
+            self.align_group.addButton(b)
+            seg_lay.addWidget(b)
+            self.align_btns[align] = b
+        style_row.addWidget(segment)
+        grid.addWidget(self._label("Style"), 1, 0)
+        grid.addLayout(style_row, 1, 1)
+
+        # Colour
+        colour_row = QHBoxLayout()
+        colour_row.setSpacing(1)
+        self.swatches = []
+        for name, hex_color in SWATCHES:
+            sw = ColorSwatch(hex_color)
+            sw.setToolTip(f"{name} · {hex_color}")
+            sw.clicked.connect(lambda _=False, h=hex_color: self._set_color(h))
+            colour_row.addWidget(sw)
+            self.swatches.append(sw)
+        self.custom_swatch = ColorSwatch(custom=True)
+        self.custom_swatch.setToolTip("Custom colour…")
+        self.custom_swatch.clicked.connect(self._pick_custom_color)
+        colour_row.addWidget(self.custom_swatch)
+        colour_row.addStretch(1)
+        grid.addWidget(self._label("Colour"), 2, 0)
+        grid.addLayout(colour_row, 2, 1)
+
+        # Font
+        self.font_btn = PickerButton()
+        self.font_btn.clicked.connect(lambda: self.app.show_font_menu(self.layer, self.font_btn))
+        grid.addWidget(self._label("Font"), 3, 0)
+        grid.addWidget(self.font_btn, 3, 1)
+
+        # The text box: centre X, baseline Y and width, for exact numbers (dragging works too)
+        box_row = QHBoxLayout()
+        box_row.setSpacing(4)
+        self.x_edit = self._number_field("Mid", "Centre of the box from the left edge (pt). Empty = page centre")
+        self.y_edit = self._number_field("", "Baseline from the bottom edge (pt)")
+        self.w_edit = self._number_field("", "Width of the text box (pt)")
+        for text, field in (("X", self.x_edit), ("Y", self.y_edit), ("W", self.w_edit)):
+            field.editingFinished.connect(self._on_box_typed)
+            lbl = QLabel(text)
+            lbl.setObjectName("popLabel")
+            box_row.addWidget(lbl)
+            box_row.addWidget(field)
+            box_row.addSpacing(3)
+        center = QToolButton()
+        center.setIcon(make_icon("center", C["text2"], 14))
+        center.setFixedSize(24, 24)
+        center.setToolTip("Center the box on the page")
+        center.clicked.connect(lambda: self.app.center_layer(self.layer))
+        box_row.addWidget(center)
+        box_row.addStretch(1)
+        grid.addWidget(self._label("Box"), 4, 0)
+        grid.addLayout(box_row, 4, 1)
+        outer.addLayout(grid)
+
+        outer.addWidget(self._line())
+        foot = QHBoxLayout()
+        remove = QPushButton("Remove from certificate")
+        remove.setToolTip("Delete")
+        remove.setObjectName("danger")
+        remove.setIcon(make_icon("trash", C["red_text"], 13))
+        remove.setCursor(Qt.PointingHandCursor)
+        remove.clicked.connect(lambda: self.app.remove_layer(self.layer))
+        foot.addWidget(remove)
+        foot.addStretch(1)
+        outer.addLayout(foot)
+
+    # -- building blocks
+    def _label(self, text):
+        lbl = QLabel(text)
+        lbl.setObjectName("popLabel")
+        return lbl
+
+    def _line(self):
+        line = QFrame()
+        line.setObjectName("popLine")
+        return line
+
+    def _toggle(self, icon, tip):
+        b = QToolButton()
+        b.setCheckable(True)
+        b.setIcon(make_icon(icon, C["text2"], 15, on_color="#FFFFFF", stroke=2.1))
+        b.setFixedSize(26, 26)
+        b.setToolTip(tip)
+        return b
+
+    def _number_field(self, placeholder, tip):
+        field = QLineEdit()
+        field.setObjectName("field")
+        field.setFixedWidth(48)
+        field.setPlaceholderText(placeholder)
+        field.setToolTip(tip)
+        field.setValidator(QDoubleValidator(0.0, 10000.0, 1))
+        return field
+
+    # -- showing a layer
+    def load(self, layer):
+        self.layer = layer
+        ensure_layer_box(layer, self.app.canvas.page_w)
+        self._loading = True
         try:
-            spix = self.sig_entry.get("pixmap")
-            if spix and not spix.isNull():
-                scale_fraction = float(self.sig_entry.get("scale", 0.2))
-                target_w = int(self._base_pixmap.width() * max(min(scale_fraction, 1.0), 0.02))
-                ratio = spix.height() / max(spix.width(), 1)
-                target_h = max(1, int(target_w * ratio))
-                
-                # Create placed rect centered on click position
-                self._placed_rect = QRect(
-                    pos.x() - target_w // 2,
-                    pos.y() - target_h // 2,
-                    target_w,
-                    target_h
-                )
-                
-                # Ensure rect stays within bounds
-                if self._placed_rect.left() < 0:
-                    self._placed_rect.moveLeft(0)
-                if self._placed_rect.top() < 0:
-                    self._placed_rect.moveTop(0)
-                if self._placed_rect.right() > self._base_pixmap.width():
-                    self._placed_rect.moveRight(self._base_pixmap.width())
-                if self._placed_rect.bottom() > self._base_pixmap.height():
-                    self._placed_rect.moveBottom(self._base_pixmap.height())
-                
-                self._placement_mode = False
-                self._redraw()
-        except Exception:
-            pass
+            info = self.app.column_info(layer["column"]) or {}
+            self.badge.setText(info.get("letter", "·"))
+            self.title.setText(layer["column"])
+            value = self.app.layer_text(layer, self.app.current_record())
+            self.subtitle.setText(value or "Empty in this row")
+            kind = info.get("kind", "text")
+            self.kind.setText(KIND_LABELS.get(kind, "Text").upper())
+            set_prop(self.kind, "kind", kind)
+            size = int(layer.get("size") or 30)
+            self.size_spin.setValue(size)
+            self.size_slider.setValue(max(6, min(160, size)))
+            self.bold_btn.setChecked(bool(layer.get("bold")))
+            self.italic_btn.setChecked(bool(layer.get("italic")))
+            self.underline_btn.setChecked(bool(layer.get("underline")))
+            self.case_btn.setChecked(bool(layer.get("title_case")))
+            self.align_btns.get(layer.get("align", "center"), self.align_btns["center"]).setChecked(True)
+            self._sync_colour()
+            self.sync_font()
+            self.sync_position()
+        finally:
+            self._loading = False
+        self.adjustSize()
 
-    def _update_hover_state(self, pos):
-        """Update hover states for handles and confirm button."""
-        old_hover_handle = self._hover_handle
-        old_confirm_hover = self._confirm_btn_hover
-        
-        self._hover_handle = None
-        self._confirm_btn_hover = False
-        
-        # Check handle hover
-        for i, (handle_type, handle_rect) in enumerate(self._resize_handles):
-            # Apply slight right offset to hover hit test
-            adj = QRect(handle_rect)
-            adj.translate(self._handle_hit_offset)
-            if adj.contains(pos):
-                self._hover_handle = i
-                self._set_cursor_for_handle(handle_type)
-                break
+    def _sync_colour(self):
+        current = QColor(self.layer.get("color") or "#000000").name().upper()
+        matched = False
+        for sw in self.swatches:
+            on = sw.color.name().upper() == current
+            sw.setChecked(on)
+            matched = matched or on
+        self.custom_swatch.color = QColor() if matched else QColor(current)
+        self.custom_swatch.setChecked(not matched)
+        self.custom_swatch.update()
+
+    def sync_font(self):
+        if self.layer is not None:
+            self.font_btn.setText(self.app.font_label_for(self.layer))
+
+    def sync_position(self):
+        if self.layer is None:
+            return
+        x, w = self.layer.get("x"), self.layer.get("w")
+        if not self.x_edit.hasFocus():
+            self.x_edit.setText("" if x is None else f"{float(x):g}")
+        if not self.y_edit.hasFocus():
+            self.y_edit.setText(f"{float(self.layer.get('y') or 0):g}")
+        if not self.w_edit.hasFocus():
+            self.w_edit.setText("" if not w else f"{float(w):g}")
+
+    # -- edits
+    def _set(self, key, value):
+        if self._loading or self.layer is None:
+            return
+        if self.layer.get(key) != value:
+            self.app.checkpoint(("size", id(self.layer)) if key == "size" else None)
+        self.layer[key] = value
+        self.app.on_layer_style_changed(self.layer)
+
+    def _on_slider(self, value):
+        if self._loading:
+            return
+        self._loading = True
+        self.size_spin.setValue(value)
+        self._loading = False
+        self._set("size", int(value))
+
+    def _on_spin(self, value):
+        if self._loading:
+            return
+        self._loading = True
+        self.size_slider.setValue(max(6, min(160, value)))
+        self._loading = False
+        self._set("size", int(value))
+
+    def _on_align(self, align):
+        if self._loading or self.layer is None:
+            return
+        self.layer["align"] = align
+        self.app.on_layer_style_changed(self.layer)
+
+    def _set_color(self, hex_color):
+        if self.layer is None:
+            return
+        if (self.layer.get("color") or "").upper() != QColor(hex_color).name().upper():
+            self.app.checkpoint()
+        self.layer["color"] = QColor(hex_color).name().upper()
+        self._sync_colour()
+        self.app.on_layer_style_changed(self.layer)
+
+    def _pick_custom_color(self):
+        layer = self.layer
+        if layer is None:
+            return
+        original = layer.get("color") or "#000000"
+        before = self.app._snapshot()
+        dlg = QColorDialog(QColor(original), self.app)
+        dlg.setWindowTitle("Text colour")
+        dlg.setOption(QColorDialog.DontUseNativeDialog, True)
+
+        def live(colour):
+            if colour.isValid() and self.layer is layer:
+                layer["color"] = colour.name().upper()
+                self.app.on_layer_style_changed(layer)
+
+        dlg.currentColorChanged.connect(live)
+        if dlg.exec() == QDialog.Accepted and dlg.selectedColor().isValid():
+            layer["color"] = dlg.selectedColor().name().upper()
         else:
-            # Check confirm button hover, then interior move cursor, else default
-            if self._confirm_btn_rect and QRect(self._confirm_btn_rect).translated(self._confirm_hit_offset).contains(pos):
-                self._confirm_btn_hover = True
-                self.preview_label.setCursor(Qt.PointingHandCursor)
-            elif self._placed_rect and self._placed_rect.contains(pos):
-                # Inside image → show 4-arrows move cursor
-                self.preview_label.setCursor(Qt.SizeAllCursor)
-            else:
-                self.preview_label.unsetCursor()
-        
-        # Redraw if hover state changed
-        if old_hover_handle != self._hover_handle or old_confirm_hover != self._confirm_btn_hover:
-            self._redraw()
+            layer["color"] = original
+        if layer["color"].upper() != original.upper():
+            self.app.checkpoint(snapshot=before)
+        self.app.on_layer_style_changed(layer)
+        if self.layer is layer:
+            self._sync_colour()
 
-    def _set_cursor_for_handle(self, handle_type):
-        """Set appropriate cursor for the handle type."""
-        # Mapping per requirement:
-        # tl/br → SizeFDiagCursor, tr/bl → SizeBDiagCursor
-        cursor_map = {
-            "nw": Qt.SizeFDiagCursor,
-            "se": Qt.SizeFDiagCursor,
-            "ne": Qt.SizeBDiagCursor,
-            "sw": Qt.SizeBDiagCursor,
-            "n": Qt.SizeVerCursor,
-            "s": Qt.SizeVerCursor,
-            "w": Qt.SizeHorCursor,
-            "e": Qt.SizeHorCursor,
-        }
-        self.preview_label.setCursor(cursor_map.get(handle_type, Qt.SizeAllCursor))
-
-    def _start_resize(self, pos):
-        """Start resize operation if clicking on a handle."""
-        for i, (handle_type, handle_rect) in enumerate(self._resize_handles):
-            # Apply slight right offset to click hit test
-            adj = QRect(handle_rect)
-            adj.translate(self._handle_hit_offset)
-            if adj.contains(pos):
-                self._resize_mode = True
-                self._resize_handle = i
-                self._resize_start_pos = QPoint(pos.x() - self._handle_hit_offset.x(), pos.y() - self._handle_hit_offset.y())
-                self._resize_start_rect = QRect(self._placed_rect)
-                # Remember handle center to compute deltas consistently
-                self._active_handle_offset = QPoint(adj.center().x() - pos.x(), adj.center().y() - pos.y())
-                return True
-        
-        return False
-    def _handle_resize_drag(self, pos):
-        """Handle resize dragging based on the active handle."""
-        if not self._resize_start_rect or self._resize_handle is None:
+    def _on_box_typed(self):
+        if self.layer is None:
             return
-            
-        handle_type = self._resize_handles[self._resize_handle][0]
-        # Apply inverse of the hotspot offset to align drag delta with visual handle
-        # Adjust by both hit offset and any initial click offset relative to handle center
-        adjusted_pos = QPoint(
-            pos.x() - self._handle_hit_offset.x() + self._active_handle_offset.x(),
-            pos.y() - self._handle_hit_offset.y() + self._active_handle_offset.y(),
-        )
-        delta = adjusted_pos - self._resize_start_pos
-        new_rect = QRect(self._resize_start_rect)
-        
-        # Handle different resize types
-        if handle_type == "nw":
-            # Top-left corner - maintain aspect ratio
-            self._resize_corner(new_rect, delta, "nw", True)
-        elif handle_type == "ne":
-            # Top-right corner - maintain aspect ratio
-            self._resize_corner(new_rect, delta, "ne", True)
-        elif handle_type == "sw":
-            # Bottom-left corner - maintain aspect ratio
-            self._resize_corner(new_rect, delta, "sw", True)
-        elif handle_type == "se":
-            # Bottom-right corner - maintain aspect ratio
-            self._resize_corner(new_rect, delta, "se", True)
-        elif handle_type == "n":
-            # Top side - height only (drag up reduces, drag down increases)
-            new_rect.setTop(self._resize_start_rect.top() + delta.y())
-        elif handle_type == "s":
-            # Bottom side - height only (drag down increases)
-            new_rect.setBottom(self._resize_start_rect.bottom() + delta.y())
-        elif handle_type == "w":
-            # Left side - width only (drag left increases width to left)
-            new_rect.setLeft(self._resize_start_rect.left() + delta.x())
-        elif handle_type == "e":
-            # Right side - width only (drag right increases width)
-            new_rect.setRight(self._resize_start_rect.right() + delta.x())
-        
-        # Ensure minimum size and keep center consistent where possible
-        min_size = 24
-        if new_rect.width() < min_size:
-            if handle_type in ["nw", "w", "sw"]:
-                new_rect.setLeft(new_rect.right() - min_size)
-            else:
-                new_rect.setRight(new_rect.left() + min_size)
-        if new_rect.height() < min_size:
-            if handle_type in ["nw", "n", "ne"]:
-                new_rect.setTop(new_rect.bottom() - min_size)
-            else:
-                new_rect.setBottom(new_rect.top() + min_size)
-        
-        # Keep within bounds while preserving the side being dragged
-        bounds = self._base_pixmap.rect()
-        if new_rect.left() < bounds.left():
-            new_rect.setLeft(bounds.left())
-        if new_rect.top() < bounds.top():
-            new_rect.setTop(bounds.top())
-        if new_rect.right() > bounds.right():
-            new_rect.setRight(bounds.right())
-        if new_rect.bottom() > bounds.bottom():
-            new_rect.setBottom(bounds.bottom())
-        
-        self._placed_rect = new_rect
-        self._redraw()
 
-    def _handle_move_drag(self, pos):
-        """Drag the placed rect by its interior (move)."""
-        if not getattr(self, "_move_start_pos", None) or not getattr(self, "_move_start_rect", None):
+        def number(field):
+            text = field.text().strip().replace(",", ".")
+            try:
+                return float(text) if text else None
+            except ValueError:
+                return "bad"
+
+        x, y, w = number(self.x_edit), number(self.y_edit), number(self.w_edit)
+        new = {"x": self.layer.get("x") if x == "bad" else x,
+               "y": self.layer.get("y") if y in ("bad", None) else y,
+               "w": self.layer.get("w") if w in ("bad", None) else max(10.0, w)}
+        if any(new[k] != self.layer.get(k) for k in new):
+            self.app.checkpoint()
+        if x != "bad":
+            self.layer["x"] = x
+        if y not in ("bad", None):
+            self.layer["y"] = y
+        if w not in ("bad", None):
+            self.layer["w"] = max(10.0, w)
+        self.app.on_layer_style_changed(self.layer)
+
+    # -- geometry and painting
+    def body_rect(self):
+        return QRectF(self.SH, self.SH - 4, self.width() - 2 * self.SH, self.height() - 2 * self.SH)
+
+    def place(self, body_left, target_y, area_height):
+        """Put the card's left edge at body_left with its arrow pointing at target_y."""
+        self.adjustSize()
+        body_h = self.height() - 2 * self.SH
+        top = target_y - 40
+        top = max(8, min(top, area_height - body_h - 8))
+        self._nub_y = max(16, min(target_y - top, body_h - 16))
+        self.move(int(body_left - self.SH), int(top - (self.SH - 4)))
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        body = self.body_rect()
+        paint_soft_shadow(p, body, 8, layers=12, alpha=16, dy=6)
+        path = QPainterPath()
+        path.addRoundedRect(body, 8, 8)
+        ny = body.top() + self._nub_y
+        nub = QPainterPath()
+        nub.moveTo(body.left() + 1, ny - 7)
+        nub.lineTo(body.left() - self.NUB, ny)
+        nub.lineTo(body.left() + 1, ny + 7)
+        nub.closeSubpath()
+        path = path.united(nub)
+        p.fillPath(path, QColor(C["panel"]))
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
+        p.drawPath(path)
+
+    def mousePressEvent(self, event):
+        # Clicks on the shadow around the card count as clicking outside it
+        if not self.body_rect().adjusted(-self.NUB, 0, 0, 0).contains(event.position()):
+            self.app.close_popover()
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.app.close_popover()
             return
-        delta = pos - self._move_start_pos
-        new_rect = QRect(self._move_start_rect)
-        new_rect.translate(delta)
-        # Keep within bounds
-        bounds = self._base_pixmap.rect()
-        if new_rect.left() < bounds.left():
-            new_rect.moveLeft(bounds.left())
-        if new_rect.top() < bounds.top():
-            new_rect.moveTop(bounds.top())
-        if new_rect.right() > bounds.right():
-            new_rect.moveRight(bounds.right())
-        if new_rect.bottom() > bounds.bottom():
-            new_rect.moveBottom(bounds.bottom())
-        self._placed_rect = new_rect
-        self._redraw()
+        super().keyPressEvent(event)
 
-    def _resize_corner(self, rect, delta, corner, maintain_aspect):
-        """Resize from a corner, optionally maintaining aspect ratio."""
-        if maintain_aspect:
-            # Maintain aspect ratio uniformly across corners
-            original_ratio = self._resize_start_rect.width() / max(self._resize_start_rect.height(), 1)
 
-            # Determine signed scale based on corner and drag direction
-            scale_x = delta.x()
-            scale_y = delta.y()
+# ============================================================================
+# The preview: the template page, with text fields and signatures you can drag
+# ============================================================================
 
-            if corner == "nw":
-                # Negative x expands leftwards; negative y expands upwards
-                scale = -min(abs(scale_x), abs(scale_y)) * (1 if (scale_x < 0 and scale_y < 0) else (-1 if (scale_x > 0 or scale_y > 0) else 1))
-                rect.setLeft(rect.left() + scale)
-                rect.setTop(rect.top() + (scale / original_ratio))
-            elif corner == "ne":
-                # Positive x expands to the right; negative y expands upwards
-                scale = min(abs(scale_x), abs(scale_y)) * (1 if (scale_x > 0 and scale_y < 0) else (-1 if (scale_x < 0 or scale_y > 0) else 1))
-                rect.setRight(rect.right() + scale)
-                rect.setTop(rect.top() - (scale / original_ratio))
-            elif corner == "sw":
-                # Negative x expands to the left; positive y expands downward
-                # Use signed scale, but move left edge opposite to sign so positive scale moves left
-                scale = min(abs(scale_x), abs(scale_y)) * (1 if (scale_x < 0 and scale_y > 0) else (-1 if (scale_x > 0 or scale_y < 0) else 1))
-                rect.setLeft(rect.left() - scale)
-                rect.setBottom(rect.bottom() + (scale / original_ratio))
-            elif corner == "se":
-                # Positive x and y expand bottom-right
-                scale = min(abs(scale_x), abs(scale_y)) * (1 if (scale_x > 0 and scale_y > 0) else (-1 if (scale_x < 0 or scale_y < 0) else 1))
-                rect.setRight(rect.right() + scale)
-                rect.setBottom(rect.bottom() + (scale / original_ratio))
+class PreviewCanvas(QWidget):
+    selectionChanged = Signal()
+    objectEdited = Signal()
+    styleRequested = Signal(object)
+
+    MARGIN = 56
+    SNAP_PX = 7
+    HANDLE = 8
+    REF_PX = 200.0
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.page_pixmap = None
+        self.page_w = 0.0
+        self.page_h = 0.0
+        self.zoom = 1.0
+        self.selected = None        # ("text", layer) or ("sig", signature)
+        self.hover = None
+        self.external_hover = None  # set while the pointer is over a row in the side panel
+        self._drag = None
+        self._pan_from = None
+        self._guide_v = False
+        self._guide_h = False
+        self._path_cache = {}
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self._dots = self._make_dot_brushes()
+
+    DOT_STEP = 20
+    DOT_SHADES = 16
+
+    @classmethod
+    def _make_dot_brushes(cls):
+        """Dot-grid tiles in shades from faint lilac to faint violet, on the stage colour."""
+        start, end = (176, 124, 216, 46), (118, 92, 214, 22)
+        brushes = []
+        for i in range(cls.DOT_SHADES):
+            t = i / (cls.DOT_SHADES - 1)
+            colour = QColor(*[round(start[k] + (end[k] - start[k]) * t) for k in range(4)])
+            pm = QPixmap(cls.DOT_STEP, cls.DOT_STEP)
+            pm.fill(QColor(C["stage"]))
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(colour)
+            p.drawEllipse(QPointF(cls.DOT_STEP / 2.0, cls.DOT_STEP / 2.0), 0.9, 0.9)
+            p.end()
+            brushes.append(QBrush(pm))
+        return brushes
+
+    def _paint_dots(self, p, rect):
+        """The dot grid, its dots shading from lilac at the top left of the view to violet at the
+        bottom right. The dots move with the page; the shading stays with the view."""
+        view = QRectF(self.visibleRegion().boundingRect())
+        if view.isEmpty():
+            view = QRectF(self.rect())
+        cell = self.DOT_STEP * 5
+        last = self.DOT_SHADES - 1
+        y = (rect.top() // cell) * cell
+        while y <= rect.bottom():
+            x = (rect.left() // cell) * cell
+            while x <= rect.right():
+                t = ((x + cell / 2.0 - view.left()) / max(view.width(), 1.0)
+                     + (y + cell / 2.0 - view.top()) / max(view.height(), 1.0)) / 2.0
+                shade = self._dots[max(0, min(last, round(t * last)))]
+                p.fillRect(QRect(x, y, cell, cell).intersected(rect), shade)
+                x += cell
+            y += cell
+
+    # -- page and geometry
+    def has_page(self):
+        return self.page_pixmap is not None and self.page_w > 0 and self.page_h > 0
+
+    def set_page(self, pixmap, width_pts, height_pts):
+        self.page_pixmap = pixmap
+        self.page_w, self.page_h = float(width_pts), float(height_pts)
+        self._update_size()
+        self.update()
+
+    def set_zoom(self, zoom):
+        self.zoom = zoom
+        self._update_size()
+        self.update()
+
+    def content_size(self):
+        return QSize(int(math.ceil(self.page_w * self.zoom + 2 * self.MARGIN)),
+                     int(math.ceil(self.page_h * self.zoom + 2 * self.MARGIN)))
+
+    def _update_size(self):
+        self.setMinimumSize(self.content_size() if self.page_w else QSize(0, 0))
+
+    def page_rect(self):
+        pw, ph = self.page_w * self.zoom, self.page_h * self.zoom
+        x = max(self.MARGIN, (self.width() - pw) / 2.0)
+        y = max(self.MARGIN, (self.height() - ph) / 2.0)
+        return QRectF(round(x), round(y), pw, ph)
+
+    def to_canvas(self, x_pt, y_pt):
+        r = self.page_rect()
+        return QPointF(r.left() + x_pt * self.zoom, r.top() + (self.page_h - y_pt) * self.zoom)
+
+    def to_pdf(self, point):
+        r = self.page_rect()
+        return (point.x() - r.left()) / self.zoom, self.page_h - (point.y() - r.top()) / self.zoom
+
+    # -- text and signature geometry (shared by painting and hit-testing)
+    def _ref_path(self, family, text):
+        key = (family, text)
+        hit = self._path_cache.get(key)
+        if hit is not None:
+            return hit
+        font = QFont(family)
+        font.setPixelSize(int(self.REF_PX))
+        font.setKerning(False)
+        font.setHintingPreference(QFont.PreferNoHinting)
+        fm = QFontMetricsF(font)
+        path = QPainterPath()
+        path.addText(0, 0, font, text)
+        value = (path, fm.horizontalAdvance(text), fm.ascent(), fm.descent())
+        if len(self._path_cache) > 500:
+            self._path_cache.clear()
+        self._path_cache[key] = value
+        return value
+
+    def text_items(self):
+        items = []
+        if not self.has_page():
+            return items
+        record = self.app.current_record()
+        r = self.page_rect()
+        z = self.zoom
+        for layer in self.app.layers:
+            ensure_layer_box(layer, self.page_w)
+            text = self.app.layer_text(layer, record)
+            placeholder = not text
+            if placeholder:
+                text = layer["column"]
+            ref_path, ref_w, ref_asc, ref_desc = self._ref_path(self.app.qt_family_for(layer), text)
+            size = float(layer.get("size") or 30)
+            k = size * z / self.REF_PX
+            width = ref_w * k
+            left_pt = text_left_in_box(layer, width / z, self.page_w)
+            bx = r.left() + left_pt * z
+            by = r.top() + (self.page_h - float(layer.get("y") or 0)) * z
+            shear = -ITALIC_SLANT * k if layer.get("italic") else 0.0
+            path = QTransform(k, 0, shear, k, bx, by).map(ref_path)
+            asc, desc = ref_asc * k, ref_desc * k
+            text_box = QRectF(bx, by - asc, width, asc + desc).united(path.boundingRect())
+            underline = None
+            if layer.get("underline"):
+                th = max(0.5 * z, size * UNDERLINE_THICKNESS * z)
+                underline = QRectF(bx, by + size * UNDERLINE_OFFSET * z - th / 2.0, width, th)
+                text_box = text_box.united(underline)
+            centre = self.page_w / 2.0 if layer.get("x") is None else float(layer["x"])
+            box_w = float(layer["w"])
+            frame = QRectF(r.left() + (centre - box_w / 2.0) * z, text_box.top() - 3, box_w * z, text_box.height() + 6)
+            stroke = size * BOLD_STROKE * z if layer.get("bold") else 0.0
+            items.append({"layer": layer, "path": path, "box": text_box, "frame": frame, "underline": underline,
+                          "stroke": stroke, "placeholder": placeholder, "width": width, "left": bx, "baseline": by,
+                          "overflow": width > box_w * z + 0.5})
+        return items
+
+    def sig_items(self):
+        items = []
+        if not self.has_page():
+            return items
+        z = self.zoom
+        for sig in self.app.signatures:
+            if not self.app.ensure_sig_geometry(sig):
+                continue
+            top_left = self.to_canvas(float(sig["x_pts"]), float(sig["y_pts"]))
+            items.append({"sig": sig, "rect": QRectF(top_left.x(), top_left.y(),
+                                                      float(sig["w_pts"]) * z, float(sig["h_pts"]) * z)})
+        return items
+
+    # -- painting
+    def paintEvent(self, event):
+        p = QPainter(self)
+        self._paint_dots(p, event.rect())
+        if not self.has_page():
+            return
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        r = self.page_rect()
+        paint_soft_shadow(p, r, 2, layers=16, alpha=12, dy=6)
+        p.drawPixmap(r, self.page_pixmap, QRectF(self.page_pixmap.rect()))
+
+        sigs = self.sig_items()
+        texts = self.text_items()
+        p.save()
+        p.setClipRect(r)
+        for it in sigs:
+            pm = it["sig"].get("pixmap")
+            if pm is not None and not pm.isNull():
+                p.drawPixmap(it["rect"], pm, QRectF(pm.rect()))
+        for it in texts:
+            colour = QColor(it["layer"].get("color") or "#000000")
+            if it["placeholder"]:
+                colour.setAlpha(80)
+            p.fillPath(it["path"], colour)
+            if it["stroke"]:
+                p.strokePath(it["path"], QPen(colour, it["stroke"], Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            if it["underline"] is not None:
+                p.fillRect(it["underline"], colour)
+        p.restore()
+
+        if self._guide_v or self._guide_h:
+            p.setPen(QPen(QColor("#FF4FA3"), 1, Qt.DashLine))
+            if self._guide_v:
+                p.drawLine(QPointF(r.center().x(), r.top()), QPointF(r.center().x(), r.bottom()))
+            if self._guide_h:
+                p.drawLine(QPointF(r.left(), r.center().y()), QPointF(r.right(), r.center().y()))
+
+        line = QColor(C["accent_line"])
+        hover = self.hover or self.external_hover
+        for it in sigs:
+            sig = it["sig"]
+            rect = it["rect"]
+            if self.selected is not None and self.selected[1] is sig:
+                p.setPen(QPen(line, 1.5))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(rect)
+                self._draw_tag(p, rect, "Signature", r)
+                for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+                    self._draw_handle(p, QRectF(corner.x() - 4, corner.y() - 4, 8, 8))
+            elif hover is not None and hover[1] is sig:
+                self._draw_dashed(p, rect, line)
+        for it in texts:
+            layer = it["layer"]
+            frame = it["frame"]
+            colour = QColor(C["amber"]) if it["overflow"] else line
+            if self.selected is not None and self.selected[1] is layer:
+                p.setPen(QPen(colour, 1.5))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(frame)
+                tag = layer["column"] + ("  ·  text is wider than the box" if it["overflow"] else "")
+                self._draw_tag(p, frame, tag, r, it["overflow"])
+                for edge_x in (frame.left(), frame.right()):
+                    self._draw_handle(p, QRectF(edge_x - 3, frame.center().y() - 7, 6, 14))
+            elif hover is not None and hover[1] is layer:
+                self._draw_dashed(p, frame, colour)
+        p.end()
+
+    @staticmethod
+    def _draw_dashed(p, rect, colour):
+        c = QColor(colour)
+        c.setAlpha(170)
+        p.setPen(QPen(c, 1, Qt.DashLine))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(rect)
+
+    @staticmethod
+    def _draw_handle(p, rect):
+        p.setPen(QPen(QColor(C["accent_line"]), 1.2))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(rect, 2, 2)
+
+    def _draw_tag(self, p, rect, text, page, warn=False):
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        font.setWeight(QFont.DemiBold)
+        fm = QFontMetricsF(font)
+        w, h = fm.horizontalAdvance(text) + 12, 18.0
+        y = rect.top() - h - 3
+        if y < page.top() - h:
+            y = rect.bottom() + 3
+        tag = QRectF(rect.left(), y, w, h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(C["amber"] if warn else C["accent"]))
+        p.drawRoundedRect(tag, 3, 3)
+        p.setPen(QColor("#1A1A1E" if warn else "#FFFFFF"))
+        p.setFont(font)
+        p.drawText(tag, Qt.AlignCenter, text)
+
+    # -- hit testing
+    def _hit(self, pos):
+        sel = self.selected[1] if self.selected else None
+        texts = self.text_items()
+        for it in reversed(texts):  # the selected field can be grabbed anywhere in its box
+            if it["layer"] is sel and it["frame"].contains(pos):
+                return "text", it["layer"], it
+        for it in reversed(texts):
+            if it["box"].adjusted(-5, -3, 5, 3).contains(pos):
+                return "text", it["layer"], it
+        for it in reversed(self.sig_items()):
+            if it["rect"].contains(pos):
+                return "sig", it["sig"], it
+        return None
+
+    def _handle_at(self, pos):
+        if not self.selected:
+            return None
+        kind, obj = self.selected
+        if kind == "text":
+            it = next((i for i in self.text_items() if i["layer"] is obj), None)
+            if it is None:
+                return None
+            f = it["frame"]
+            if f.top() - 4 <= pos.y() <= f.bottom() + 4:
+                if abs(pos.x() - f.left()) <= self.HANDLE:
+                    return "box-l", f
+                if abs(pos.x() - f.right()) <= self.HANDLE:
+                    return "box-r", f
+            return None
+        it = next((i for i in self.sig_items() if i["sig"] is obj), None)
+        if it is None:
+            return None
+        r = it["rect"]
+        for name, corner in (("tl", r.topLeft()), ("tr", r.topRight()), ("bl", r.bottomLeft()), ("br", r.bottomRight())):
+            if abs(pos.x() - corner.x()) <= self.HANDLE and abs(pos.y() - corner.y()) <= self.HANDLE:
+                return name, r
+        return None
+
+    # -- selection
+    def select(self, selection):
+        same = (selection is None and self.selected is None) or (
+            selection is not None and self.selected is not None
+            and selection[0] == self.selected[0] and selection[1] is self.selected[1])
+        self.selected = selection
+        self.update()
+        if not same:
+            self.selectionChanged.emit()
+
+    def set_external_hover(self, hover):
+        self.external_hover = hover
+        self.update()
+
+    # -- mouse
+    def mousePressEvent(self, event):
+        pos = event.position()
+        if event.button() == Qt.MiddleButton:
+            self._pan_from = event.globalPosition()
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+        if event.button() != Qt.LeftButton:
+            return super().mousePressEvent(event)
+        self.setFocus(Qt.MouseFocusReason)
+        if not self.has_page():
+            return
+        handle = self._handle_at(pos)
+        if handle:
+            name, rect = handle
+            obj = self.selected[1]
+            if name.startswith("box"):
+                self._drag = {"mode": "box", "layer": obj, "edge": name, "start": QRectF(rect), "moved": False}
+            else:
+                self._drag = {"mode": "resize", "sig": obj, "corner": name, "start": QRectF(rect),
+                              "aspect": rect.height() / max(rect.width(), 1.0), "moved": False}
+            return
+        hit = self._hit(pos)
+        if hit:
+            kind, obj, it = hit
+            self.select((kind, obj))
+            if kind == "text":
+                centre = self.to_canvas(self.page_w / 2.0 if obj.get("x") is None else float(obj["x"]), float(obj["y"]))
+                self._drag = {"mode": "text", "layer": obj, "offset": centre - pos, "moved": False,
+                              "mid": it["baseline"] - it["box"].center().y()}
+            else:
+                self._drag = {"mode": "sig", "sig": obj, "offset": it["rect"].topLeft() - pos, "moved": False}
+            self.setCursor(Qt.SizeAllCursor)
         else:
-            # Free resize without aspect ratio constraint
-            if corner == "nw":
-                rect.setTopLeft(rect.topLeft() + delta)
-            elif corner == "ne":
-                rect.setTopRight(rect.topRight() + delta)
-            elif corner == "sw":
-                rect.setBottomLeft(rect.bottomLeft() + delta)
-            elif corner == "se":
-                rect.setBottomRight(rect.bottomRight() + delta)
+            self.select(None)
+            self.app.close_popover()
+            self._pan_from = event.globalPosition()
+            self.setCursor(Qt.ClosedHandCursor)
 
-    def _confirm_placement(self):
-        """Confirm the placement and save the final position/size."""
-        if not self._placed_rect:
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._drag:
+            d = self._drag
+            if not d["moved"]:
+                self.app.checkpoint()
+            d["moved"] = True
+            mods = event.modifiers()
+            if d["mode"] == "text":
+                self._move_text(d, pos, bool(mods & Qt.AltModifier))
+            elif d["mode"] == "box":
+                self._resize_box(d, pos, bool(mods & Qt.AltModifier))
+            elif d["mode"] == "sig":
+                self._move_sig(d, pos, bool(mods & Qt.AltModifier))
+            else:
+                self._resize_sig(d, pos, bool(mods & Qt.ShiftModifier))
+            self.update()
+            self.app.on_canvas_object_moved()
             return
-            
-        try:
-            # Calculate the scale based on final size vs original page width
-            page_width_px = self._base_pixmap.width()
-            page_height_px = self._base_pixmap.height()
-            
-            # Convert to PDF coordinates (top-left based) and save per-axis sizes
-            top_left_x_px = self._placed_rect.left()
-            top_left_y_px = self._placed_rect.top()
-            
-            self.sig_entry["x_pts"] = float(top_left_x_px / self._scale_x)
-            self.sig_entry["y_pts"] = float((self._base_pixmap.height() - top_left_y_px) / self._scale_y)
-            self.sig_entry["w_pts"] = float(self._placed_rect.width() / self._scale_x)
-            self.sig_entry["h_pts"] = float(self._placed_rect.height() / self._scale_y)
-            
-            # Slider removed; nothing to sync here
-            
-            self.accept()
-        except Exception:
-            # Fallback - just accept with current values
-            self.accept()
+        if self._pan_from is not None:
+            now = event.globalPosition()
+            self.app.pan_preview(now - self._pan_from)
+            self._pan_from = now
+            return
+        new_hover, cursor = None, Qt.ArrowCursor
+        if self.has_page():
+            handle = self._handle_at(pos)
+            if handle:
+                name = handle[0]
+                cursor = (Qt.SizeHorCursor if name.startswith("box")
+                          else Qt.SizeFDiagCursor if name in ("tl", "br") else Qt.SizeBDiagCursor)
+            else:
+                hit = self._hit(pos)
+                if hit:
+                    new_hover, cursor = (hit[0], hit[1]), Qt.SizeAllCursor
+        old = self.hover
+        if (new_hover is None) != (old is None) or (new_hover and old and new_hover[1] is not old[1]):
+            self.hover = new_hover
+            self.update()
+        self.setCursor(cursor)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag:
+            moved = self._drag.get("moved")
+            self._drag = None
+            self._guide_v = self._guide_h = False
+            self.update()
+            if moved:
+                self.objectEdited.emit()
+        self._pan_from = None
+        self.setCursor(Qt.SizeAllCursor if self.hover else Qt.ArrowCursor)
+
+    def mouseDoubleClickEvent(self, event):
+        hit = self._hit(event.position()) if self.has_page() else None
+        if hit and hit[0] == "text":
+            self.styleRequested.emit(hit[1])
+
+    def leaveEvent(self, event):
+        if self.hover is not None:
+            self.hover = None
+            self.update()
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            self.app.zoom_by(1.12 if event.angleDelta().y() > 0 else 1 / 1.12, event.position())
+            event.accept()
+        else:
+            event.ignore()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        arrows = (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down)
+        if self.selected and key in arrows:
+            step = 10.0 if event.modifiers() & Qt.ShiftModifier else 1.0
+            dx = {Qt.Key_Left: -step, Qt.Key_Right: step}.get(key, 0.0)
+            dy = {Qt.Key_Up: step, Qt.Key_Down: -step}.get(key, 0.0)
+            kind, obj = self.selected
+            self.app.checkpoint(("nudge", id(obj)))
+            if kind == "text":
+                if dx:
+                    base = self.page_w / 2.0 if obj.get("x") is None else float(obj["x"])
+                    obj["x"] = round(min(max(base + dx, 0.0), self.page_w), 1)
+                obj["y"] = round(min(max(float(obj["y"]) + dy, 0.0), self.page_h), 1)
+            else:
+                obj["x_pts"] = min(max(float(obj["x_pts"]) + dx, 0.0), self.page_w - float(obj["w_pts"]))
+                obj["y_pts"] = min(max(float(obj["y_pts"]) + dy, float(obj["h_pts"])), self.page_h)
+            self.update()
+            self.app.on_canvas_object_moved()
+            self.objectEdited.emit()
+            return
+        if not self.selected and key in (Qt.Key_Left, Qt.Key_Right):
+            (self.app.on_prev_preview if key == Qt.Key_Left else self.app.on_next_preview)()
+            return
+        if key == Qt.Key_PageUp:
+            self.app.on_prev_preview()
+            return
+        if key == Qt.Key_PageDown:
+            self.app.on_next_preview()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter) and self.selected and self.selected[0] == "text":
+            self.styleRequested.emit(self.selected[1])
+            return
+        super().keyPressEvent(event)
+
+    # -- dragging
+    def _move_text(self, d, pos, free):
+        """Move the field's box. Its centre snaps to the page centre."""
+        layer = d["layer"]
+        r = self.page_rect()
+        centre = pos + d["offset"]
+        self._guide_v = not free and abs(centre.x() - r.center().x()) <= self.SNAP_PX
+        self._guide_h = not free and abs(centre.y() - d["mid"] - r.center().y()) <= self.SNAP_PX
+        if self._guide_h:
+            centre.setY(r.center().y() + d["mid"])
+        x_pt, y_pt = self.to_pdf(centre)
+        layer["x"] = None if self._guide_v else round(min(max(x_pt, 0.0), self.page_w), 1)
+        layer["y"] = round(min(max(y_pt, 0.0), self.page_h), 1)
+
+    def _resize_box(self, d, pos, symmetric):
+        """Drag a side of the text box. Alt resizes both sides around the centre."""
+        layer, start = d["layer"], d["start"]
+        z = self.zoom
+        r = self.page_rect()
+        left, right = start.left(), start.right()
+        if d["edge"] == "box-l":
+            left = min(pos.x(), right - 10 * z)
+            if symmetric:
+                right = start.center().x() + (start.center().x() - left)
+        else:
+            right = max(pos.x(), left + 10 * z)
+            if symmetric:
+                left = start.center().x() - (right - start.center().x())
+        layer["w"] = round((right - left) / z, 1)
+        centre_pt = ((left + right) / 2.0 - r.left()) / z
+        keep_centred = symmetric and layer.get("x") is None
+        layer["x"] = None if keep_centred else round(centre_pt, 1)
+
+    def _move_sig(self, d, pos, free):
+        sig = d["sig"]
+        r = self.page_rect()
+        top_left = pos + d["offset"]
+        w_px = float(sig["w_pts"]) * self.zoom
+        h_px = float(sig["h_pts"]) * self.zoom
+        self._guide_v = not free and abs(top_left.x() + w_px / 2.0 - r.center().x()) <= self.SNAP_PX
+        self._guide_h = not free and abs(top_left.y() + h_px / 2.0 - r.center().y()) <= self.SNAP_PX
+        if self._guide_v:
+            top_left.setX(r.center().x() - w_px / 2.0)
+        if self._guide_h:
+            top_left.setY(r.center().y() - h_px / 2.0)
+        x_pt, y_pt = self.to_pdf(top_left)
+        sig["x_pts"] = min(max(x_pt, 0.0), max(0.0, self.page_w - float(sig["w_pts"])))
+        sig["y_pts"] = min(max(y_pt, float(sig["h_pts"])), self.page_h)
+
+    def _resize_sig(self, d, pos, free_aspect):
+        sig, start, corner = d["sig"], d["start"], d["corner"]
+        sx = 1 if corner in ("tr", "br") else -1
+        sy = 1 if corner in ("bl", "br") else -1
+        fixed = {"br": start.topLeft(), "bl": start.topRight(), "tr": start.bottomLeft(), "tl": start.bottomRight()}[corner]
+        w = max(12.0, (pos.x() - fixed.x()) * sx)
+        h = max(12.0, (pos.y() - fixed.y()) * sy)
+        if not free_aspect:
+            aspect = d["aspect"]
+            if w * aspect > h:
+                h = w * aspect
+            else:
+                w = h / aspect
+        left = fixed.x() if sx > 0 else fixed.x() - w
+        top = fixed.y() if sy > 0 else fixed.y() - h
+        x_pt, y_pt = self.to_pdf(QPointF(left, top))
+        sig["x_pts"], sig["y_pts"] = x_pt, y_pt
+        sig["w_pts"], sig["h_pts"] = w / self.zoom, h / self.zoom
+        sig["scale"] = sig["w_pts"] / max(self.page_w, 1.0)
+
+
+# ============================================================================
+# Main window
+# ============================================================================
+
+GENERATE_LABEL = "Generate"
 
 
 class CertificateGeneratorApp(QMainWindow):
@@ -1961,1742 +2819,1125 @@ class CertificateGeneratorApp(QMainWindow):
         self.names_file_path = ""
         self.template_pdf_path = ""
         self.output_folder_path = ""
-        self.font_path = ""
-        self.font_size = 30
-        self.y_position = 300
-        self.x_position = None  # PDF points; default to page center on first preview load
-        self.name_column = "Name"
-        self.preview_zoom = 1.0
-        self._panning = False
-        self._pan_start = None
-        self._fit_on_next_load = False
-        self._show_required_feedback = False
-        # Text color state (default black)
-        try:
-            self.text_color = QColor("#000000")
-        except Exception:
-            self.text_color = QColor(0, 0, 0)
-        self._last_valid_text_color_hex = "#000000"
-        # Multi-preview state
-        self.preview_names = []
+        self.font_path = ""             # default font for every text field
+        self.layers = []                # text fields placed on the certificate
+        self.file_name_column = None    # column the PDF files are named after
+        self.signatures = []            # dicts: path, pixmap, x_pts, y_pts (top edge), w_pts, h_pts, scale
+        self.sheet_headers = []
+        self.sheet_rows = []
+        self.columns = []               # column profiles (kind, sample, …)
+        self.records = []
         self.preview_index = 0
-        self._base_pixmap = None
-        self._last_preview_key = None
-        self._pdf_page_width_pts = None
-        self._pdf_page_height_pts = None
-        # Signatures state: list of dicts {path, pixmap, pdf_image, x_pts, y_pts, scale, w_pts, h_pts}
-        self.signatures = []
-        # Signature hover/frames state
-        self._signature_bounds = []  # list of dicts: {x, y, w, h, index}
-        self._sig_hover_index = -1
-        self._drag_sig_index = -1
-        self._drag_sig_offset = QPoint(0, 0)
-        self._sig_resize_index = -1
-        
-        # Load session data before setting up UI
+        self._detected = None
+        self._family_cache = {}
+        self._template_doc = None
+        self._layer_rows = []
+        self._sig_chips = []
+        self._pop_anim = None
+        self.generator_thread = None
+        self._undo = []                 # snapshots of fields and signatures, newest last
+        self._redo = []
+        self._undo_key = None           # lets a drag or slider pull count as one step
+        self._undo_time = 0.0
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(350)
+        self._save_timer.timeout.connect(self._save_session_data)
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.timeout.connect(self._render_page)
+        self._fit_mode = True
+        self._refit_timer = QTimer(self)
+        self._refit_timer.setSingleShot(True)
+        self._refit_timer.setInterval(60)
+        self._refit_timer.timeout.connect(self.zoom_fit)
+
         self._load_session_data()
-        
         self.setup_ui()
         self.apply_styles()
-        self.setup_defaults()
-        
-        # Restore signature chips and trigger preview loading after UI is ready
+        self.setAcceptDrops(True)
+        QApplication.instance().installEventFilter(self)
         QTimer.singleShot(100, self._restore_session_ui)
 
+    # ------------------------------------------------------------------ layout
     def setup_ui(self):
         self.setWindowTitle("Certificate Generator")
-        self.setMinimumSize(1000, 700)
-        
-        # Central widget
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        
-        # Main layout
-        main_layout = QHBoxLayout(central_widget)
-        main_layout.setSpacing(16)
-        main_layout.setContentsMargins(16, 16, 16, 16)
-        
-        # Left panel - Inputs and Options
-        left_panel = QWidget()
-        left_panel.setMaximumWidth(400)
-        left_layout = QVBoxLayout(left_panel)
-        
-        # File Inputs Group
-        inputs_group = QGroupBox("File Inputs")
-        inputs_layout = QGridLayout(inputs_group)
-        
-        # Names file
-        inputs_layout.addWidget(QLabel("Excel file:"), 0, 0)
-        self.names_edit = QLineEdit(self.names_file_path)
-        self.names_edit.setPlaceholderText("Select Excel or CSV file...")
-        self.names_edit.textChanged.connect(self.on_names_text_changed)
-        inputs_layout.addWidget(self.names_edit, 0, 1)
-        self.names_btn = QPushButton("Browse")
-        self.names_btn.clicked.connect(self.browse_names)
-        inputs_layout.addWidget(self.names_btn, 0, 2)
-        self.names_required_lbl = QLabel("*Required")
-        self.names_required_lbl.setStyleSheet("color: #ff4d4d; font-size: 11px; font-family: 'Segoe UI', 'Inter', 'Noto Sans', Arial, sans-serif;")
-        self.names_required_lbl.setVisible(False)
-        inputs_layout.addWidget(self.names_required_lbl, 0, 3)
-        
-        # Template PDF
-        inputs_layout.addWidget(QLabel("Template PDF:"), 1, 0)
-        self.template_edit = QLineEdit(self.template_pdf_path)
-        self.template_edit.setPlaceholderText("Select PDF template...")
-        self.template_edit.textChanged.connect(self.on_template_text_changed)
-        inputs_layout.addWidget(self.template_edit, 1, 1)
-        self.template_btn = QPushButton("Browse")
-        self.template_btn.clicked.connect(self.browse_template)
-        inputs_layout.addWidget(self.template_btn, 1, 2)
-        self.template_required_lbl = QLabel("*Required")
-        self.template_required_lbl.setStyleSheet("color: #ff4d4d; font-size: 11px; font-family: 'Segoe UI', 'Inter', 'Noto Sans', Arial, sans-serif;")
-        self.template_required_lbl.setVisible(False)
-        inputs_layout.addWidget(self.template_required_lbl, 1, 3)
-        
-        # Output folder
-        inputs_layout.addWidget(QLabel("Output folder:"), 2, 0)
-        self.output_edit = QLineEdit(self.output_folder_path)
-        self.output_edit.setPlaceholderText("Select output folder...")
-        self.output_edit.textChanged.connect(self.on_output_text_changed)
-        inputs_layout.addWidget(self.output_edit, 2, 1)
-        self.output_btn = QPushButton("Browse")
-        self.output_btn.clicked.connect(self.browse_output)
-        inputs_layout.addWidget(self.output_btn, 2, 2)
-        self.output_required_lbl = QLabel("*Required")
-        self.output_required_lbl.setStyleSheet("color: #ff4d4d; font-size: 11px; font-family: 'Segoe UI', 'Inter', 'Noto Sans', Arial, sans-serif;")
-        self.output_required_lbl.setVisible(False)
-        inputs_layout.addWidget(self.output_required_lbl, 2, 3)
-        
-        # Font file
-        inputs_layout.addWidget(QLabel("Font file:"), 3, 0)
-        self.font_edit = QLineEdit(self.font_path)
-        self.font_edit.setPlaceholderText("Select font file (.ttf/.otf)...")
-        self.font_edit.textChanged.connect(self.on_font_text_changed)
-        inputs_layout.addWidget(self.font_edit, 3, 1)
-        self.font_btn = QPushButton("Browse")
-        self.font_btn.clicked.connect(self.browse_font)
-        inputs_layout.addWidget(self.font_btn, 3, 2)
-        self.font_required_lbl = QLabel("*Required")
-        self.font_required_lbl.setStyleSheet("color: #ff4d4d; font-size: 11px; font-family: 'Segoe UI', 'Inter', 'Noto Sans', Arial, sans-serif;")
-        self.font_required_lbl.setVisible(False)
-        inputs_layout.addWidget(self.font_required_lbl, 3, 3)
-        
-        inputs_layout.setColumnStretch(1, 1)
-        inputs_layout.setColumnStretch(3, 0)
-        left_layout.addWidget(inputs_group)
-        
-        # Options Group
-        options_group = QGroupBox("Options")
-        options_layout = QGridLayout(options_group)
-        
-        # Font size
-        options_layout.addWidget(QLabel("Font size:"), 0, 0)
-        self.font_size_edit = QLineEdit(str(self.font_size))
-        self.font_size_edit.setPlaceholderText("e.g. 30")
-        self.font_size_edit.textChanged.connect(self.on_font_size_text_changed)
-        options_layout.addWidget(self.font_size_edit, 0, 1)
+        self.setMinimumSize(1060, 680)
+        self.resize(1380, 880)
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        lay = QHBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.sidebar = self._build_sidebar()
+        lay.addWidget(self.sidebar)
+        self.stage = self._build_stage()
+        lay.addWidget(self.stage, 1)
+        self.popover = StylePopover(self, root)
 
-        # Text Color control: clickable preview square (opens color dialog)
-        color_row = QHBoxLayout()
-        self.color_preview = QLabel()
-        self.color_preview.setFixedSize(22, 22)
-        self.color_preview.setStyleSheet("border: 1px solid #404040; border-radius: 4px;")
-        try:
-            self.color_preview.setCursor(Qt.PointingHandCursor)
-            self.color_preview.setToolTip("Click to choose text color")
-        except Exception:
-            pass
-        # Click to open color dialog
-        try:
-            self.color_preview.mousePressEvent = self.on_color_preview_clicked
-        except Exception:
-            pass
-        color_row.addWidget(self.color_preview)
-        color_row.addStretch(1)
-        options_layout.addLayout(color_row, 0, 2)
-        
-        # X position
-        options_layout.addWidget(QLabel("X position:"), 1, 0)
-        x_text = "" if self.x_position is None else str(int(self.x_position))
-        self.x_pos_edit = QLineEdit(x_text)
-        self.x_pos_edit.setPlaceholderText("e.g. center")
-        self.x_pos_edit.textChanged.connect(self.on_x_position_text_changed)
-        options_layout.addWidget(self.x_pos_edit, 1, 1)
+        for keys, slot in (("Ctrl+=", self.on_zoom_in), ("Ctrl++", self.on_zoom_in),
+                           ("Ctrl+-", self.on_zoom_out), ("Ctrl+0", self.zoom_fit),
+                           ("Esc", self._on_escape), ("Delete", self.delete_selected),
+                           ("Backspace", self.delete_selected), ("Ctrl+Z", self.undo),
+                           ("Ctrl+Shift+Z", self.redo), ("Ctrl+Y", self.redo)):
+            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.activated.connect(slot)
 
-        # Y position
-        options_layout.addWidget(QLabel("Y position:"), 2, 0)
-        self.y_pos_edit = QLineEdit(str(self.y_position))
-        self.y_pos_edit.setPlaceholderText("e.g. 300")
-        self.y_pos_edit.textChanged.connect(self.on_y_position_text_changed)
-        options_layout.addWidget(self.y_pos_edit, 2, 1)
-        
-        self.reconfigure_btn = QPushButton("Reconfigure Position")
-        self.reconfigure_btn.clicked.connect(self.reconfigure_position)
-        options_layout.addWidget(self.reconfigure_btn, 2, 2)
-        
-        # Name column
-        options_layout.addWidget(QLabel("Name column:"), 3, 0)
-        self.name_col_edit = QLineEdit(self.name_column)
-        self.name_col_edit.setPlaceholderText("Column header (default: Name)")
-        self.name_col_edit.textChanged.connect(self.on_name_column_changed)
-        options_layout.addWidget(self.name_col_edit, 3, 1, 1, 2)
+    def _build_sidebar(self):
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(348)
+        v = QVBoxLayout(side)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
 
-        # Removed Preview font tweak (%)
-        # options_layout.addWidget(QLabel("Preview font %:"), 3, 0)
-        # self.preview_tweak_spin = CustomSpinBox()
-        # self.preview_tweak_spin.setRange(50, 150)
-        # self.preview_tweak_spin.setValue(self.preview_tweak_percent)
-        # self.preview_tweak_spin.setSuffix("%")
-        # self.preview_tweak_spin.valueChanged.connect(self.on_preview_tweak_changed)
-        # options_layout.addWidget(self.preview_tweak_spin, 3, 1)
-        
-        left_layout.addWidget(options_group)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(16, 14, 16, 12)
+        brand.setSpacing(10)
+        logo = QLabel()
+        logo.setObjectName("logo")
+        logo.setFixedSize(24, 24)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setPixmap(icon_pixmap("award", "#FFFFFF", 14, 2.2))
+        brand.addWidget(logo)
+        brand_name = QLabel("Certificate Generator")
+        brand_name.setObjectName("brandName")
+        brand.addWidget(brand_name, 1)
+        brand_sub = QLabel(f"v{APP_VERSION}")
+        brand_sub.setObjectName("brandSub")
+        brand.addWidget(brand_sub)
+        v.addLayout(brand)
 
-        # Signatures Group (optional attachments)
-        sig_group = QGroupBox("Signatures (optional)")
-        sig_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-        sig_layout = QVBoxLayout(sig_group)
-        # Header row: title on left, button on right
-        header_row = QHBoxLayout()
-        title_lbl = QLabel("Attached Signatures")
-        title_lbl.setStyleSheet("color:#dcdcdc; font-weight:600;")
-        header_row.addWidget(title_lbl)
-        header_row.addStretch(1)
-        self.sig_add_btn = QPushButton("Attach Signature")
-        self.sig_add_btn.clicked.connect(self.attach_signature)
-        self.sig_add_btn.setFixedHeight(32)
-        self.sig_add_btn.setMinimumWidth(140)
-        header_row.addWidget(self.sig_add_btn)
-        sig_layout.addLayout(header_row)
-        # Scrollable container for signature chips (removable entries)
-        self.sig_scroll = QScrollArea()
-        self.sig_scroll.setWidgetResizable(True)
-        self.sig_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.sig_scroll.setStyleSheet("background-color: transparent; border: none;")
-        self.sig_list = QWidget()
-        self.sig_list_layout = QVBoxLayout(self.sig_list)
-        self.sig_list_layout.setContentsMargins(0,0,0,0)
-        self.sig_list_layout.setSpacing(8)
-        self.sig_scroll.setWidget(self.sig_list)
-        sig_layout.addWidget(self.sig_scroll, 1)
-        left_layout.addWidget(sig_group, 1)
-        
-        # Actions Group
-        actions_group = QGroupBox("Actions")
-        actions_layout = QVBoxLayout(actions_group)
-        
-        # Generate button
-        self.generate_btn = QPushButton("Generate Certificates")
-        self.generate_btn.setMinimumHeight(40)
+        self.side_scroll = QScrollArea()
+        self.side_scroll.setWidgetResizable(True)
+        self.side_scroll.setFrameShape(QFrame.NoFrame)
+        self.side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.side_scroll.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        content.setAutoFillBackground(False)
+        cv = QVBoxLayout(content)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(0)
+        cv.addWidget(self._build_files_card())
+        cv.addWidget(self._build_text_card())
+        cv.addWidget(self._build_signature_card())
+        cv.addWidget(self._build_output_card())
+        cv.addStretch(1)
+        self.side_scroll.setWidget(content)
+        self.side_scroll.verticalScrollBar().valueChanged.connect(lambda _v: self._position_popover())
+        v.addWidget(self.side_scroll, 1)
+
+        footer = QFrame()
+        footer.setObjectName("footer")
+        fv = QVBoxLayout(footer)
+        fv.setContentsMargins(16, 12, 16, 12)
+        fv.setSpacing(8)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.generate_btn = QPushButton(GENERATE_LABEL)
+        self.generate_btn.setObjectName("primary")
+        self.generate_btn.setCursor(Qt.PointingHandCursor)
+        self.generate_btn.setToolTip("Make a PDF for every row")
         self.generate_btn.clicked.connect(self.generate_certificates)
-        actions_layout.addWidget(self.generate_btn)
-        
-        
-
-        # Open output folder button
-        self.open_folder_btn = QPushButton("Open Output Folder")
+        row.addWidget(self.generate_btn, 1)
+        self.open_folder_btn = QToolButton()
+        self.open_folder_btn.setObjectName("square")
+        self.open_folder_btn.setFixedSize(36, 36)
+        self.open_folder_btn.setIcon(make_icon("folderOpen", C["text2"], 16))
+        self.open_folder_btn.setIconSize(QSize(16, 16))
+        self.open_folder_btn.setToolTip("Open the output folder")
+        self.open_folder_btn.setCursor(Qt.PointingHandCursor)
         self.open_folder_btn.clicked.connect(self.open_output_folder)
-        actions_layout.addWidget(self.open_folder_btn)
-        
-        # Progress bar
+        row.addWidget(self.open_folder_btn)
+        fv.addLayout(row)
         self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
         self.progress_bar.setVisible(False)
-        actions_layout.addWidget(self.progress_bar)
-        
-        # Status label
-        self.status_label = QLabel("Ready")
+        fv.addWidget(self.progress_bar)
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("status")
         self.status_label.setWordWrap(True)
-        actions_layout.addWidget(self.status_label)
-        
-        left_layout.addWidget(actions_group)
-        left_layout.addStretch()
-        
-        # Right panel - Preview
-        right_panel = QGroupBox("Preview")
-        right_layout = QVBoxLayout(right_panel)
-        # Bottom-right zoom controls: vertical slider and magnifier buttons
-        
-        # Scroll area for preview
+        fv.addWidget(self.status_label)
+        v.addWidget(footer)
+        return side
+
+    def _build_files_card(self):
+        card = Section("Files")
+        self.names_row = FileRow("sheet", "Choose a spreadsheet", "Excel or CSV")
+        self.template_row = FileRow("file", "Choose a template", "PDF, first page")
+        self.font_row = FileRow("type", "Choose a font", "Default font (.ttf)")
+        self.names_row.clicked.connect(self.browse_names)
+        self.template_row.clicked.connect(self.browse_template)
+        self.font_row.clicked.connect(self.browse_font)
+        for row in (self.names_row, self.template_row, self.font_row):
+            card.body.addWidget(row)
+        self.files_card = card
+        return card
+
+    def _build_text_card(self):
+        card = Section("Text fields")
+        self.add_btn = card.add_action("Add", self._show_add_menu, "Place another column on the certificate")
+        self.detect_text = QLabel()
+        self.detect_text.setObjectName("detectText")
+        self.detect_text.setWordWrap(True)
+        self.detect_text.setTextFormat(Qt.RichText)
+        self.detect_text.setContentsMargins(4, 0, 0, 2)
+        self.detect_text.linkActivated.connect(lambda _link: self._add_detected())
+        self.detect_text.setVisible(False)
+        card.body.addWidget(self.detect_text)
+        self.text_empty = QLabel()
+        self.text_empty.setObjectName("muted")
+        self.text_empty.setWordWrap(True)
+        self.text_empty.setContentsMargins(4, 2, 0, 2)
+        card.body.addWidget(self.text_empty)
+        holder = QWidget()
+        self.layer_list = QVBoxLayout(holder)
+        self.layer_list.setContentsMargins(0, 0, 0, 0)
+        self.layer_list.setSpacing(1)
+        card.body.addWidget(holder)
+        self.text_card = card
+        return card
+
+    def _build_signature_card(self):
+        card = Section("Signatures")
+        card.add_action("Add", self.attach_signature, "Add a signature or logo (image or PDF)")
+        self.sig_empty = QLabel("Optional. Images or PDFs, placed on every certificate.")
+        self.sig_empty.setObjectName("muted")
+        self.sig_empty.setWordWrap(True)
+        self.sig_empty.setContentsMargins(4, 2, 0, 2)
+        card.body.addWidget(self.sig_empty)
+        holder = QWidget()
+        self.sig_list = QVBoxLayout(holder)
+        self.sig_list.setContentsMargins(0, 0, 0, 0)
+        self.sig_list.setSpacing(1)
+        card.body.addWidget(holder)
+        self.sig_card = card
+        return card
+
+    def _build_output_card(self):
+        card = Section("Output")
+        self.output_row = FileRow("folder", "Choose an output folder", "Where the PDFs go")
+        self.output_row.clicked.connect(self.browse_output)
+        card.body.addWidget(self.output_row)
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 6, 4, 0)
+        row.setSpacing(10)
+        label = QLabel("Name files by")
+        label.setObjectName("fieldLabel")
+        row.addWidget(label)
+        self.name_by_btn = PickerButton("—")
+        self.name_by_btn.clicked.connect(self._show_name_by_menu)
+        row.addWidget(self.name_by_btn, 1)
+        card.body.addLayout(row)
+        self.output_card = card
+        return card
+
+    def _build_stage(self):
+        stage = QStackedWidget()
+
+        empty = QFrame()
+        empty.setObjectName("stageEmpty")
+        ev = QVBoxLayout(empty)
+        ev.addStretch(1)
+        drop = ClickableFrame()
+        drop.setObjectName("dropzone")
+        drop.setFixedWidth(400)
+        dv = QVBoxLayout(drop)
+        dv.setContentsMargins(28, 32, 28, 28)
+        dv.setSpacing(4)
+        icon = QLabel()
+        icon.setPixmap(icon_pixmap("file", C["text2"], 28, 1.5))
+        icon.setAlignment(Qt.AlignCenter)
+        dv.addWidget(icon, 0, Qt.AlignHCenter)
+        dv.addSpacing(10)
+        title = QLabel("Drop a PDF template here")
+        title.setObjectName("emptyTitle")
+        dv.addWidget(title, 0, Qt.AlignHCenter)
+        sub = QLabel("Its first page becomes the certificate")
+        sub.setObjectName("emptySub")
+        dv.addWidget(sub, 0, Qt.AlignHCenter)
+        dv.addSpacing(14)
+        choose = QPushButton("Choose template…")
+        choose.setCursor(Qt.PointingHandCursor)
+        choose.clicked.connect(self.browse_template)
+        dv.addWidget(choose, 0, Qt.AlignHCenter)
+        drop.clicked.connect(self.browse_template)
+        ev.addWidget(drop, 0, Qt.AlignHCenter)
+        ev.addStretch(1)
+
+        view = QWidget()
+        grid = QGridLayout(view)
+        grid.setContentsMargins(0, 0, 0, 0)
         self.preview_scroll = QScrollArea()
         self.preview_scroll.setWidgetResizable(True)
-        self.preview_scroll.setMinimumHeight(400)
-        
-        self.preview_widget = QLabel("PDF preview will appear here when template is selected")
-        self.preview_widget.setAlignment(Qt.AlignCenter)
-        self.preview_widget.setStyleSheet("color: #adb5bd; font-style: italic; background-color: #343a40; border: 2px dashed #495057; margin: 0px; padding: 0px;")
-        self.preview_widget.setMouseTracking(True)
-        # Enable panning by dragging
-        self.preview_widget.mousePressEvent = self.on_preview_press
-        self.preview_widget.mouseMoveEvent = self.on_preview_move
-        self.preview_widget.mouseReleaseEvent = self.on_preview_release
-        # Enable pinch-to-zoom with wheel events
-        self.preview_widget.wheelEvent = self.on_preview_wheel
-        
-        self.preview_scroll.setWidget(self.preview_widget)
-        
-        # Store zoom overlay reference for positioning
-        self.zoom_overlay = None
-        
-        # Create a container for preview with overlay controls
-        preview_container = QWidget()
-        preview_container_layout = QVBoxLayout(preview_container)
-        preview_container_layout.setContentsMargins(0, 0, 0, 0)
-        
-        # Add the scroll area to the container
-        preview_container_layout.addWidget(self.preview_scroll, 1)
-        
-        # Create zoom controls overlay (positioned inside preview panel)
-        self.zoom_overlay = QWidget(self.preview_scroll.viewport())
-        self.zoom_overlay.setFixedSize(70, 110)
-        self.zoom_overlay.move(10, -1)  # Bottom-right corner inside preview (will be repositioned in resizeEvent)
-        # Keep the overlay non-painted without forcing children to be transparent
-        self.zoom_overlay.setAutoFillBackground(False)
-        self.zoom_overlay.setObjectName("zoom_overlay")
-        # Only the overlay is transparent; children (buttons/slider) keep their own backgrounds
-        self.zoom_overlay.setStyleSheet("#zoom_overlay { background-color: transparent; border: 0px; }")
+        self.preview_scroll.setFrameShape(QFrame.NoFrame)
+        self.canvas = PreviewCanvas(self)
+        self.canvas.selectionChanged.connect(self._on_canvas_selection)
+        self.canvas.objectEdited.connect(self._queue_save)
+        self.canvas.styleRequested.connect(self.open_popover)
+        self.preview_scroll.setWidget(self.canvas)
+        grid.addWidget(self.preview_scroll, 0, 0)
 
-        zoom_layout = QHBoxLayout(self.zoom_overlay)
-        zoom_layout.setContentsMargins(3, 3, 3, 3)
-        zoom_layout.setSpacing(8)
-        
-        # Custom vertical drag bar
-        self.zoom_drag_bar = CustomZoomBar(self.preview_zoom)
-        self.zoom_drag_bar.zoom_changed.connect(self.on_zoom_changed)
-        zoom_layout.addWidget(self.zoom_drag_bar)
-        
-        # Buttons column (on the right) - tighter spacing
-        btn_layout = QVBoxLayout()
-        btn_layout.setSpacing(0)
-        btn_layout.setContentsMargins(0, 0, 0, 0)
-        
-        # Zoom in button - square with plus
-        self.zoom_in_btn = QPushButton("+")
-        self.zoom_in_btn.setFixedSize(25, 25)
-        self.zoom_in_btn.clicked.connect(self.on_zoom_in)
-        btn_layout.addWidget(self.zoom_in_btn)
-        
-        # Zoom out button - square with minus
-        self.zoom_out_btn = QPushButton("-")
-        self.zoom_out_btn.setFixedSize(25, 25)
-        self.zoom_out_btn.clicked.connect(self.on_zoom_out)
-        btn_layout.addWidget(self.zoom_out_btn)
-        
-        zoom_layout.addLayout(btn_layout)
-        
-        # Hide zoom controls until a template is chosen
-        self.zoom_overlay.setVisible(False)
-        
-        right_layout.addWidget(preview_container, 1)
+        def tool(icon, tip, slot):
+            b = QToolButton()
+            b.setIcon(make_icon(icon, C["text2"], 14, stroke=2))
+            b.setFixedSize(24, 24)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            return b
 
-        # Navigation arrows overlay (left/right of preview)
-        self.nav_left_btn = QPushButton("<", self.preview_scroll.viewport())
-        self.nav_left_btn.setObjectName("nav_left_btn")
-        self.nav_left_btn.setFixedSize(36, 36)
-        self.nav_left_btn.clicked.connect(self.on_prev_preview)
-        self.nav_left_btn.setVisible(False)
+        self.nav_pill = FloatPill(view)
+        self.nav_prev = tool("chevronLeft", "Previous row (Page Up)", self.on_prev_preview)
+        self.nav_next = tool("chevronRight", "Next row (Page Down)", self.on_next_preview)
+        self.nav_title = QLabel()
+        self.nav_title.setObjectName("navTitle")
+        self.nav_count = QLabel()
+        self.nav_count.setObjectName("navCount")
+        self.nav_pill.lay.addWidget(self.nav_prev)
+        self.nav_pill.lay.addSpacing(6)
+        self.nav_pill.lay.addWidget(self.nav_title)
+        self.nav_pill.lay.addSpacing(4)
+        self.nav_pill.lay.addWidget(self.nav_count)
+        self.nav_pill.lay.addSpacing(6)
+        self.nav_pill.lay.addWidget(self.nav_next)
 
-        self.nav_right_btn = QPushButton(">", self.preview_scroll.viewport())
-        self.nav_right_btn.setObjectName("nav_right_btn")
-        self.nav_right_btn.setFixedSize(36, 36)
-        self.nav_right_btn.clicked.connect(self.on_next_preview)
-        self.nav_right_btn.setVisible(False)
-        # Ensure a modern, clean font
-        try:
-            nav_font = QFont("Segoe UI", 12)
-            nav_font.setWeight(QFont.DemiBold)
-            self.nav_left_btn.setFont(nav_font)
-            self.nav_right_btn.setFont(nav_font)
-        except Exception:
-            pass
-        
-        # Add panels to main layout
-        main_layout.addWidget(left_panel)
-        main_layout.addWidget(right_panel, 1)
+        self.zoom_pill = FloatPill(view)
+        self.zoom_label = QPushButton("100%")
+        self.zoom_label.setObjectName("zoomLabel")
+        self.zoom_label.setToolTip("Actual size")
+        self.zoom_label.setCursor(Qt.PointingHandCursor)
+        self.zoom_label.clicked.connect(lambda: self.set_zoom(1.0))
+        divider = QFrame()
+        divider.setObjectName("vline")
+        divider.setFixedHeight(14)
+        self.zoom_pill.lay.addWidget(tool("minus", "Zoom out (Ctrl -)", self.on_zoom_out))
+        self.zoom_pill.lay.addWidget(self.zoom_label)
+        self.zoom_pill.lay.addWidget(tool("plus", "Zoom in (Ctrl +)", self.on_zoom_in))
+        self.zoom_pill.lay.addSpacing(2)
+        self.zoom_pill.lay.addWidget(divider)
+        self.zoom_pill.lay.addSpacing(2)
+        self.zoom_pill.lay.addWidget(tool("fit", "Fit to window (Ctrl 0)", self.zoom_fit))
+
+        view.installEventFilter(self)
+        stage.addWidget(empty)
+        stage.addWidget(view)
+        self.stage_empty = empty
+        self.stage_view = view
+        return stage
 
     def apply_styles(self):
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #1e1e1e;
-                color: #ffffff;
-            }
-            
-            QWidget {
-                background-color: #1e1e1e;
-                color: #ffffff;
-            }
-            
-            QGroupBox {
-                font-weight: bold;
-                font-size: 12px;
-                color: #ffffff;
-                border: 2px solid #404040;
-                border-radius: 8px;
-                margin-top: 8px;
-                padding-top: 8px;
-                background-color: #2d2d2d;
-            }
-            
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 12px;
-                padding: 0 8px 0 8px;
-                background-color: #2d2d2d;
-                color: #ffffff;
-            }
-            
-            QLabel {
-                color: #e0e0e0;
-                font-size: 11px;
-                background-color: transparent;
-            }
-            
-            QLineEdit {
-                border: 2px solid #404040;
-                border-radius: 6px;
-                padding: 8px 12px;
-                font-size: 11px;
-                background-color: #3d3d3d;
-                color: #ffffff;
-            }
-            
-            QLineEdit:focus {
-                border-color: #8e44ad;
-                outline: none;
-            }
+        QApplication.instance().setStyleSheet(build_stylesheet())
 
-            /* Required state styling */
-            QLineEdit[required="true"] {
-                border-color: #ff4d4d;
-            }
-            QLineEdit[required="true"]:hover {
-                border-color: #ffb3b3;
-            }
-            
-            QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 #9b59b6, stop:0.5 #8e44ad, stop:1 #7d3c98);
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 10px 18px;
-                font-size: 11px;
-                font-weight: bold;
-                min-width: 80px;
-            }
-            
-            QPushButton:hover {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 #af7ac5, stop:0.5 #a569bd, stop:1 #9b59b6);
-            }
-            
-            QPushButton:pressed {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 #7d3c98, stop:0.5 #6c3483, stop:1 #5b2c6f);
-            }
-            
-            QPushButton:disabled {
-                background-color: #555555;
-                color: #888888;
-            }
-            
-            QPushButton#generate_btn {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 #9b59b6, stop:0.5 #8e44ad, stop:1 #7d3c98);
-                font-size: 13px;
-                font-weight: bold;
-                padding: 12px 20px;
-            }
-            
-            QPushButton#generate_btn:hover {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 #af7ac5, stop:0.5 #a569bd, stop:1 #9b59b6);
-            }
-            
-            QPushButton#open_folder_btn {
-                background-color: #1a1a1a;
-                color: white;
-            }
-            
-            QPushButton#open_folder_btn:hover {
-                background-color: #2a2a2a;
-            }
-            
-            QPushButton#zoom_in_btn, QPushButton#zoom_out_btn {
-                background-color: #2d2d2d;
-                color: #aaaaaa;
-                border: 1px solid #404040;
-                border-radius: 4px;
-                font-size: 16px;
-                font-weight: normal;
-                font-family: "Segoe UI", "Arial", sans-serif;
-                padding: 0px;
-                min-width: 0px;
-            }
-            
-            QPushButton#zoom_in_btn:hover, QPushButton#zoom_out_btn:hover {
-                background-color: #3d3d3d;
-                color: #cccccc;
-            }
-            
-            QPushButton#zoom_in_btn:pressed, QPushButton#zoom_out_btn:pressed {
-                background-color: #1d1d1d;
-                color: #888888;
-            }
-            
-            QPushButton#nav_left_btn, QPushButton#nav_right_btn {
-                background-color: #2d2d2d;
-                color: #d0d0d0;
-                border: 1px solid #404040;
-                border-radius: 18px; /* half of 36px */
-                font-size: 18px;
-                font-weight: 600;
-                font-family: "Segoe UI", "Inter", "Noto Sans", "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
-                padding: 0px;
-                min-width: 0px;
-            }
+    # ------------------------------------------------------------- overlays
+    def _position_overlays(self):
+        view = self.stage_view
+        w, h = view.width(), view.height()
+        vbar = self.preview_scroll.verticalScrollBar()
+        hbar = self.preview_scroll.horizontalScrollBar()
+        right = vbar.width() if vbar.isVisible() else 0
+        bottom = hbar.height() if hbar.isVisible() else 0
+        for pill in (self.nav_pill, self.zoom_pill):
+            pill.adjustSize()
+            pill.raise_()
+        self.nav_pill.move((w - right - self.nav_pill.width()) // 2, 4)
+        self.zoom_pill.move(w - right - self.zoom_pill.width() - 4, h - bottom - self.zoom_pill.height() - 2)
 
-            QPushButton#nav_left_btn:hover, QPushButton#nav_right_btn:hover {
-                background-color: #3a3a3a;
-                color: #ffffff;
-                border-color: #555555;
-            }
+    def _update_overlays(self):
+        self.nav_pill.setVisible(bool(self.records))
+        self._update_nav()
+        QTimer.singleShot(0, self._position_overlays)
 
-            QPushButton#nav_left_btn:disabled, QPushButton#nav_right_btn:disabled {
-                background-color: #262626;
-                color: #777777;
-                border-color: #333333;
-            }
+    def _update_nav(self):
+        count = len(self.records)
+        if not count:
+            return
+        record = self.current_record()
+        key = self.key_column()
+        key_layer = next((l for l in self.layers if l["column"] == key), None)
+        label = (layer_value(key_layer, record) if key_layer else (record or {}).get(key or "", "")) or f"Row {self.preview_index + 1}"
+        self.nav_title.setText(self.nav_title.fontMetrics().elidedText(label, Qt.ElideRight, 260))
+        self.nav_count.setText(f"{self.preview_index + 1} / {count}")
+        self.nav_prev.setEnabled(self.preview_index > 0)
+        self.nav_next.setEnabled(self.preview_index < count - 1)
+        self.nav_pill.adjustSize()
+        QTimer.singleShot(0, self._position_overlays)
 
-            /* Signature chip (file + remove) */
-            QWidget#sig_chip {
-                background-color: #242424;
-                border: 1px solid #3a3a3a;
-                border-radius: 10px;
-                padding: 6px 10px;
-                /* transitions not supported in QSS; removed warnings */
-            }
-            QLabel#sig_chip_label {
-                color: #dddddd;
-                font-size: 11px;
-            }
-            QPushButton#sig_remove_btn {
-                background-color: rgba(255,77,77,0.08);
-                color: #FF4D4D;
-                border: 1px solid #7a3a3a;
-                border-radius: 11px;
-                font-size: 12px;
-                padding: 1px 5px;
-                min-width: 0px;
-            }
-            QPushButton#sig_remove_btn:hover {
-                background-color: rgba(255,77,77,0.15);
-                border-color: #a24a4a;
-            }
+    def _update_zoom_label(self):
+        self.zoom_label.setText(f"{round(self.canvas.zoom * 100)}%")
 
-            QWidget#sig_chip:hover {
-                border-color: #8e44ad;
-                background-color: #2b2236;
-                border: 1px solid rgba(142,68,173,0.35);
-            }
-
-            
-            QProgressBar {
-                border: 2px solid #404040;
-                border-radius: 6px;
-                background-color: #3d3d3d;
-                text-align: center;
-                font-size: 11px;
-                font-weight: bold;
-                color: #ffffff;
-            }
-            
-            QProgressBar::chunk {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #9b59b6, stop:1 #8e44ad);
-                border-radius: 4px;
-            }
-            
-            QScrollArea {
-                border: 2px solid #404040;
-                border-radius: 6px;
-                background-color: #2d2d2d;
-            }
-            
-            QScrollBar:vertical, QScrollBar:horizontal {
-                background-color: #2d2d2d;
-                border: none;
-                border-radius: 6px;
-            }
-            
-            QScrollBar:vertical {
-                width: 12px;
-                margin: 0px;
-            }
-            
-            QScrollBar:horizontal {
-                height: 12px;
-                margin: 0px;
-            }
-            
-            QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #9b59b6, stop:0.5 #8e44ad, stop:1 #7d3c98);
-                border: none;
-                border-radius: 6px;
-                min-height: 20px;
-                min-width: 20px;
-            }
-            
-            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #af7ac5, stop:0.5 #a569bd, stop:1 #9b59b6);
-            }
-            
-            QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #7d3c98, stop:0.5 #6c3483, stop:1 #5b2c6f);
-            }
-            
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-                background: none;
-                border: none;
-                width: 0px;
-                height: 0px;
-            }
-            
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
-            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
-                background: none;
-            }
-        """)
-        
-        # Set object names for specific styling
-        self.generate_btn.setObjectName("generate_btn")
-        self.open_folder_btn.setObjectName("open_folder_btn")
-        self.zoom_in_btn.setObjectName("zoom_in_btn")
-        self.zoom_out_btn.setObjectName("zoom_out_btn")
-
-    def setup_defaults(self):
-        # No default font; user should choose a font file
+    # ---------------------------------------------------------------- files
+    def _dialog_dir(self, current):
         try:
-            # Initialize color UI to current text_color
-            self._apply_text_color_to_ui()
+            return os.path.dirname(current) if current else ""
         except Exception:
-            pass
-
-    def _load_session_data(self):
-        """Load session data and apply to instance variables."""
-        try:
-            session_data = load_session_data()
-            if not session_data:
-                return
-            
-            # Apply session data with validation
-            self.names_file_path = session_data.get("names_file_path", "")
-            self.template_pdf_path = session_data.get("template_pdf_path", "")
-            self.output_folder_path = session_data.get("output_folder_path", "")
-            self.font_path = session_data.get("font_path", "")
-            self.font_size = max(8, min(200, session_data.get("font_size", 30)))
-            self.y_position = max(0, min(2000, session_data.get("y_position", 300)))
-            self.x_position = session_data.get("x_position", None)
-            self.name_column = session_data.get("name_column", "Name")
-            
-            # Validate file paths exist
-            if self.names_file_path and not os.path.exists(self.names_file_path):
-                self.names_file_path = ""
-            if self.template_pdf_path and not os.path.exists(self.template_pdf_path):
-                self.template_pdf_path = ""
-            if self.output_folder_path and not os.path.isdir(self.output_folder_path):
-                self.output_folder_path = ""
-            if self.font_path and not os.path.exists(self.font_path):
-                self.font_path = ""
-            
-            # Load signature attachments
-            signatures_data = session_data.get("signatures", [])
-            self.signatures = []
-            for sig_data in signatures_data:
-                path = sig_data.get("path", "")
-                if path and os.path.exists(path):
-                    try:
-                        # Load signature pixmap
-                        sig_pixmap = None
-                        if path.lower().endswith(".pdf"):
-                            doc = fitz.open(path)
-                            page = doc.load_page(0)
-                            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
-                            img = Image.open(io.BytesIO(pix.tobytes("ppm")))
-                            buf = io.BytesIO()
-                            img.save(buf, format='PNG')
-                            buf.seek(0)
-                            sig_pixmap = QPixmap()
-                            sig_pixmap.loadFromData(buf.getvalue())
-                        else:
-                            sig_pixmap = QPixmap(path)
-                        
-                        if sig_pixmap and not sig_pixmap.isNull():
-                            sig_entry = {
-                                "path": path,
-                                "pixmap": sig_pixmap,
-                                "x_pts": sig_data.get("x_pts"),
-                                "y_pts": sig_data.get("y_pts"),
-                                "scale": sig_data.get("scale", 0.2),
-                            }
-                            self.signatures.append(sig_entry)
-                    except Exception:
-                        # Skip invalid signature files
-                        continue
-                
-            # Load text color if present
-            try:
-                hex_color = session_data.get("text_color")
-                if isinstance(hex_color, str) and hex_color.strip():
-                    qc = QColor(hex_color.strip())
-                    if qc.isValid():
-                        self.text_color = qc
-                        self._last_valid_text_color_hex = self._qcolor_to_hex(qc)
-            except Exception:
-                pass
-        except Exception:
-            # Reset to defaults if session data is corrupted
-            pass
-
-    def _save_session_data(self):
-        """Save current session data."""
-        try:
-            # Prepare signature data for saving (only essential info, not pixmaps)
-            signatures_data = []
-            for sig in self.signatures:
-                sig_data = {
-                    "path": sig.get("path", ""),
-                    "x_pts": sig.get("x_pts"),
-                    "y_pts": sig.get("y_pts"),
-                    "scale": sig.get("scale", 0.2),
-                }
-                signatures_data.append(sig_data)
-            
-            session_data = {
-                "names_file_path": self.names_file_path,
-                "template_pdf_path": self.template_pdf_path,
-                "output_folder_path": self.output_folder_path,
-                "font_path": self.font_path,
-                "font_size": self.font_size,
-                "y_position": self.y_position,
-                "x_position": self.x_position,
-                "name_column": self.name_column,
-                "signatures": signatures_data,
-                "text_color": self._text_color_hex(),
-            }
-            save_session_data(session_data)
-        except Exception:
-            # Fail silently - session memory is optional
-            pass
-
-    def _restore_session_ui(self):
-        """Restore signature chips and trigger preview loading after UI is ready."""
-        try:
-            # Restore signature chips
-            for sig_entry in self.signatures:
-                self._create_signature_chip(sig_entry)
-            
-            # Trigger preview loading if we have both template and names
-            if self.template_pdf_path and self.names_file_path:
-                self._build_preview_names()
-                self.load_preview()
-                # Show zoom controls and position them
-                try:
-                    self.zoom_overlay.setVisible(True)
-                    QTimer.singleShot(0, self.position_zoom_overlay)
-                    QTimer.singleShot(0, self.position_nav_buttons)
-                except Exception:
-                    pass
-        except Exception:
-            # Fail silently if restoration fails
-            pass
-
-    def _create_signature_chip(self, sig_entry):
-        """Create a signature chip UI element for the given signature entry."""
-        try:
-            # Create chip UI - card-like row
-            chip = QWidget()
-            chip.setObjectName("sig_chip")
-            chip_lay = QHBoxLayout(chip)
-            chip_lay.setContentsMargins(10,8,10,8)
-            chip_lay.setSpacing(10)
-            
-            # left: thumbnail
-            thumb = QLabel()
-            thumb.setFixedSize(36, 28)
-            spix = sig_entry.get("pixmap")
-            if spix and not spix.isNull():
-                thumb.setPixmap(spix.scaled(36, 28, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            thumb.setStyleSheet("border:1px solid #404040; border-radius:4px; background-color:#222;")
-            chip_lay.addWidget(thumb)
-            
-            # middle: filename and meta
-            name_col = QVBoxLayout()
-            name_lbl = QLabel(os.path.basename(sig_entry.get("path", "Unknown")))
-            name_lbl.setObjectName("sig_chip_label")
-            name_lbl.setStyleSheet("font-weight:600; color:#e8e8e8;")
-            meta_lbl = QLabel("Click to reposition · Drag in preview")
-            meta_lbl.setStyleSheet("color:#a0a0a0; font-size:10px;")
-            name_col.addWidget(name_lbl)
-            name_col.addWidget(meta_lbl)
-            chip_lay.addLayout(name_col, 1)
-            
-            # right: actions (remove)
-            rm = QPushButton("✕")
-            rm.setObjectName("sig_remove_btn")
-            rm.setFixedSize(22, 22)
-            # Ensure visibility and contrast; keep background fully neutral and icon-based X
-            rm.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-            rm.setCursor(Qt.PointingHandCursor)
-            rm.setStyleSheet(
-                "QPushButton#sig_remove_btn {"
-                "  background: none;"
-                "  background-color: transparent;"
-                "  border: 1px solid #FF4D4D;"
-                "  border-radius: 11px;"
-                "  padding: 0px;"
-                "  min-width: 22px; min-height: 22px;"
-                "}"
-                "QPushButton#sig_remove_btn:hover {"
-                "  background: none;"
-                "  background-color: rgba(255,77,77,0.12);"
-                "}"
-            )
-            # Draw a crisp red X icon so it never looks like a filled square
-            try:
-                icon_size = 12
-                pm = QPixmap(icon_size, icon_size)
-                pm.fill(Qt.transparent)
-                p = QPainter(pm)
-                p.setRenderHint(QPainter.Antialiasing)
-                pen = QPen(QColor('#FF4D4D'))
-                pen.setWidth(2)
-                p.setPen(pen)
-                p.drawLine(2, 2, icon_size - 3, icon_size - 3)
-                p.drawLine(icon_size - 3, 2, 2, icon_size - 3)
-                p.end()
-                rm.setIcon(QIcon(pm))
-                rm.setIconSize(QSize(icon_size, icon_size))
-                rm.setText("")
-            except Exception:
-                # Fallback to text if icon drawing fails
-                rm.setText("✕")
-            chip_lay.addWidget(rm)
-            self.sig_list_layout.addWidget(chip)
-
-            def _remove():
-                try:
-                    idx = self.signatures.index(sig_entry)
-                    self.signatures.pop(idx)
-                except ValueError:
-                    pass
-                chip.setParent(None)
-                chip.deleteLater()
-                if self._base_pixmap is not None:
-                    self.refresh_preview_overlay()
-                # Save session data after removal
-                self._save_session_data()
-            rm.clicked.connect(_remove)
-
-            # Click chip to reconfigure placement
-            def _reconfigure():
-                if not self.template_pdf_path:
-                    return
-                try:
-                    # Open a lightweight placement dialog for the selected signature
-                    dlg = SignaturePositionDialog(self.template_pdf_path, self, sig_entry)
-                    if dlg.exec() == QDialog.Accepted:
-                        # sig_entry updated in the dialog
-                        if self._base_pixmap is not None:
-                            self.refresh_preview_overlay()
-                        # Save session data after reconfiguration
-                        self._save_session_data()
-                except Exception as e:
-                    QMessageBox.critical(self, "Signature", f"Error reconfiguring signature: {e}")
-            chip.mouseReleaseEvent = lambda ev: (_reconfigure() if ev.button() == Qt.LeftButton else None)
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Signature", f"Error creating signature chip: {e}")
+            return ""
 
     def browse_names(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Select Excel or CSV File", "", 
-            "Excel files (*.xlsx);;CSV files (*.csv);;All files (*)"
-        )
-        if file_path:
-            self.names_edit.setText(file_path)
-            self.names_file_path = file_path
-            # Rebuild preview names list
-            self._build_preview_names()
-            self.preview_index = 0
-            # Refresh preview if template is already loaded
-            if self.template_pdf_path:
-                if self._base_pixmap is None:
-                    self.load_preview()
-                else:
-                    self.refresh_preview_overlay()
-            self.update_nav_buttons()
-            # Save session data
-            self._save_session_data()
-        self._update_required_feedback()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a spreadsheet", self._dialog_dir(self.names_file_path),
+            "Spreadsheets (*.xlsx *.xlsm *.xls *.csv);;All files (*)")
+        if path:
+            self.set_names_file(path)
 
     def browse_template(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Select Template PDF", "", 
-            "PDF files (*.pdf);;All files (*)"
-        )
-        if file_path:
-            self.template_edit.setText(file_path)
-            self.template_pdf_path = file_path
-            # Load preview
-            self._fit_on_next_load = True
-            # Ensure names list is prepared if names file already chosen
-            self._build_preview_names()
-            self.load_preview()
-            # Show zoom controls now that a template is selected and position them
-            try:
-                self.zoom_overlay.setVisible(True)
-                QTimer.singleShot(0, self.position_zoom_overlay)
-                QTimer.singleShot(0, self.position_nav_buttons)
-            except Exception:
-                pass
-            # Auto-open Y position selector
-            self.reconfigure_position()
-            # Save session data
-            self._save_session_data()
-        self._update_required_feedback()
-
-    def browse_output(self):
-        folder_path = QFileDialog.getExistingDirectory(self, "Select Output Folder")
-        if folder_path:
-            self.output_edit.setText(folder_path)
-            self.output_folder_path = folder_path
-            # Save session data
-            self._save_session_data()
-        self._update_required_feedback()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose the certificate template", self._dialog_dir(self.template_pdf_path),
+            "PDF files (*.pdf);;All files (*)")
+        if path:
+            self.set_template(path)
 
     def browse_font(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Select Font File", "", 
-            "Font files (*.ttf *.otf);;All files (*)"
-        )
-        if file_path:
-            self.font_edit.setText(file_path)
-            self.font_path = file_path
-            # Refresh preview if template is already loaded
-            if self.template_pdf_path:
-                self.load_preview()
-            # Save session data
-            self._save_session_data()
-        self._update_required_feedback()
+        start = self._dialog_dir(self.font_path) or (str(FONTS_DIR) if FONTS_DIR.is_dir() else "")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a font", start, "Fonts (*.ttf *.otf);;All files (*)")
+        if path:
+            self.set_default_font(path)
 
-    def attach_signature(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Attach Signature (image or PDF)", "",
-            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.pdf);;All files (*)"
-        )
-        if not file_path:
-            return
+    def browse_output(self):
+        path = QFileDialog.getExistingDirectory(self, "Choose where to save the certificates", self.output_folder_path)
+        if path:
+            self.set_output_folder(path)
+
+    def set_names_file(self, path):
+        self.names_file_path = path
+        self._load_sheet()
+        self._queue_save()
+
+    def set_template(self, path, initial=False):
         try:
-            # Load preview pixmap for overlay
-            sig_pixmap = None
-            if file_path.lower().endswith(".pdf"):
-                doc = fitz.open(file_path)
-                page = doc.load_page(0)
-                pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
-                img = Image.open(io.BytesIO(pix.tobytes("ppm")))
-                buf = io.BytesIO()
-                img.save(buf, format='PNG')
-                buf.seek(0)
-                sig_pixmap = QPixmap()
-                sig_pixmap.loadFromData(buf.getvalue())
-            else:
-                sig_pixmap = QPixmap(file_path)
-
-            if sig_pixmap is None or sig_pixmap.isNull():
-                QMessageBox.warning(self, "Signature", "Could not load the selected signature.")
-                return
-
-            # Initial placement near bottom-right quarter, scaled to 20% of page width
-            sig_entry = {
-                "path": file_path,
-                "pixmap": sig_pixmap,
-                "x_pts": None,  # will be computed on first refresh
-                "y_pts": None,
-                "scale": 0.2,
-            }
-            self.signatures.append(sig_entry)
-            
-            # Create chip UI using the shared method
-            self._create_signature_chip(sig_entry)
-
-            # Immediately open placement dialog
-            try:
-                dlg = SignaturePositionDialog(self.template_pdf_path, self, sig_entry)
-                if dlg.exec() == QDialog.Accepted:
-                    if self._base_pixmap is not None:
-                        self.refresh_preview_overlay()
-                    # Save session data after successful configuration
-                    self._save_session_data()
-                else:
-                    # If user cancels first configuration, remove the chip and entry
-                    try:
-                        idx = self.signatures.index(sig_entry)
-                        self.signatures.pop(idx)
-                    except ValueError:
-                        pass
-                    # Find and remove the chip that was created
-                    for i in range(self.sig_list_layout.count()):
-                        widget = self.sig_list_layout.itemAt(i).widget()
-                        if widget and widget.objectName() == "sig_chip":
-                            widget.setParent(None)
-                            widget.deleteLater()
-                            break
-                    if self._base_pixmap is not None:
-                        self.refresh_preview_overlay()
-            except Exception as e:
-                QMessageBox.critical(self, "Signature", f"Error configuring signature: {e}")
-        except Exception as e:
-            QMessageBox.critical(self, "Signature", f"Error attaching signature: {e}")
-
-    def on_font_size_changed(self, value):
-        self.font_size = value
-        # Refresh preview if template is already loaded
-        if self.template_pdf_path:
-            self.load_preview()
-
-    def on_font_size_text_changed(self, text):
-        """Live update font size as user types"""
-        try:
-            value = int(text) if text.strip() else 30
-            if 8 <= value <= 200:  # Valid range
-                self.font_size = value
-                if self.template_pdf_path:
-                    # Only overlay changes; reuse base pixmap for snappy updates
-                    if self._base_pixmap is not None:
-                        self.refresh_preview_overlay()
-                    else:
-                        self.load_preview()
-                # Save session data
-                self._save_session_data()
-        except ValueError:
-            pass  # Ignore invalid input while typing
-        self._update_required_feedback()
-
-    def _text_color_hex(self) -> str:
-        try:
-            return (self.text_color.name().upper() if hasattr(self, 'text_color') else "#000000")
-        except Exception:
-            return "#000000"
-
-    def _apply_text_color_to_ui(self):
-        try:
-            hexv = self._text_color_hex()
-            if hasattr(self, 'color_hex_edit'):
-                self.color_hex_edit.setText(hexv)
-            if hasattr(self, 'color_preview'):
-                self.color_preview.setStyleSheet(
-                    f"border: 1px solid #404040; border-radius: 4px; background-color: {hexv};")
-            # Refresh preview overlay color
-            if self._base_pixmap is not None:
-                self.refresh_preview_overlay()
-        except Exception:
-            pass
-
-    def on_pick_color(self):
-        try:
-            initial = self.text_color if hasattr(self, 'text_color') else QColor("#000000")
-            original_hex = self._qcolor_to_hex(initial)
-            dlg = QColorDialog(initial, self)
-            try:
-                dlg.setWindowTitle("Select Text Color")
-            except Exception:
-                pass
-
-            def _on_current_color_changed(c):
-                try:
-                    if c.isValid():
-                        self.text_color = c
-                        # Live update preview and UI
-                        self._apply_text_color_to_ui()
-                except Exception:
-                    pass
-
-            def _on_selected(c):
-                try:
-                    if c.isValid():
-                        self.text_color = c
-                        self._last_valid_text_color_hex = self._qcolor_to_hex(c)
-                        self._apply_text_color_to_ui()
-                        self._save_session_data()
-                except Exception:
-                    pass
-
-            def _on_rejected():
-                try:
-                    qc = QColor(original_hex)
-                    if qc.isValid():
-                        self.text_color = qc
-                    self._apply_text_color_to_ui()
-                except Exception:
-                    pass
-
-            try:
-                dlg.currentColorChanged.connect(_on_current_color_changed)
-                dlg.colorSelected.connect(_on_selected)
-                dlg.rejected.connect(_on_rejected)
-            except Exception:
-                pass
-
-            try:
-                dlg.exec()
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    def _qcolor_to_hex(self, qc: QColor) -> str:
-        try:
-            return qc.name().upper()
-        except Exception:
-            return "#000000"
-
-    def on_color_hex_edited(self):
-        try:
-            txt = (self.color_hex_edit.text() or "").strip().upper()
-            if not txt:
-                # Revert if empty
-                self.color_hex_edit.setText(self._last_valid_text_color_hex)
-                return
-            if not txt.startswith('#'):
-                txt = '#' + txt
-            # Validate #RRGGBB
-            ok = (len(txt) == 7 and all(c in '0123456789ABCDEF' for c in txt[1:]))
-            if ok:
-                qc = QColor(txt)
-                if qc.isValid():
-                    self.text_color = qc
-                    self._last_valid_text_color_hex = txt
-                    self._apply_text_color_to_ui()
-                    self._save_session_data()
-                    return
-            # Invalid -> revert
-            self.color_hex_edit.setText(self._last_valid_text_color_hex)
-        except Exception:
-            try:
-                self.color_hex_edit.setText(self._last_valid_text_color_hex)
-            except Exception:
-                pass
-
-    def on_color_preview_clicked(self, event):
-        try:
-            # Delegate to existing color dialog logic
-            self.on_pick_color()
-        except Exception:
-            pass
-
-    def on_y_position_changed(self, value):
-        self.y_position = value
-        # Refresh preview if template is already loaded
-        if self.template_pdf_path:
-            self.load_preview()
-
-    def on_x_position_text_changed(self, text):
-        try:
-            if text.strip().lower() in ("", "center"):
-                self.x_position = None
-            else:
-                value = float(text)
-                if value >= 0:
-                    self.x_position = value
-        except ValueError:
-            pass
-        if self.template_pdf_path:
-            if self._base_pixmap is not None:
-                self.refresh_preview_overlay()
-            else:
-                self.load_preview()
-        # Save session data
-        self._save_session_data()
-
-    def on_y_position_text_changed(self, text):
-        """Live update Y position as user types"""
-        try:
-            value = int(text) if text.strip() else 300
-            if 0 <= value <= 2000:  # Valid range
-                self.y_position = value
-                if self.template_pdf_path:
-                    # Only overlay changes; reuse base pixmap for snappy updates
-                    if self._base_pixmap is not None:
-                        self.refresh_preview_overlay()
-                    else:
-                        self.load_preview()
-                # Save session data
-                self._save_session_data()
-        except ValueError:
-            pass  # Ignore invalid input while typing
-        self._update_required_feedback()
-
-    # Removed on_preview_tweak_changed as preview tweak control was removed
-    # def on_preview_tweak_changed(self, value):
-    #     self.preview_tweak_percent = int(value)
-    #     if self.template_pdf_path:
-    #         self.load_preview()
-
-    def load_preview(self):
-        if not self.template_pdf_path or not os.path.exists(self.template_pdf_path):
-            return
-        
-        # Position zoom overlay at bottom-left after preview loads
-        if self.zoom_overlay and self.preview_scroll:
-            QTimer.singleShot(100, self.position_zoom_overlay)
-            QTimer.singleShot(100, self.position_nav_buttons)
-            
-        try:
-            doc = fitz.open(self.template_pdf_path)
+            doc = fitz.open(path)
             page = doc.load_page(0)
-            # Fit-to-width on first load after selecting a template
-            if self._fit_on_next_load:
-                try:
-                    viewport_width = max(self.preview_scroll.viewport().width(), 1)
-                except Exception:
-                    viewport_width = 800
-                pdf_width_pts = float(page.rect.width)
-                target_zoom = viewport_width / max(pdf_width_pts, 1.0)
-                self.preview_zoom = max(min(target_zoom, 4.0), 0.4)
-                # sync drag bar if present
-                try:
-                    self.zoom_drag_bar.set_zoom(self.preview_zoom)
-                except Exception:
-                    pass
-                self._fit_on_next_load = False
-
-            pix = page.get_pixmap(matrix=fitz.Matrix(self.preview_zoom, self.preview_zoom))
-            
-            img_data = pix.tobytes("ppm")
-            img = Image.open(io.BytesIO(img_data))
-            
-            # Convert PIL to QPixmap
-            img_bytes = io.BytesIO()
-            img.save(img_bytes, format='PNG')
-            img_bytes.seek(0)
-            
-            pixmap = QPixmap()
-            pixmap.loadFromData(img_bytes.getvalue())
-            # Store base pixmap and page size for fast overlay redraws
-            self._base_pixmap = pixmap
-            self._pdf_page_width_pts = float(page.rect.width)
-            self._pdf_page_height_pts = float(page.rect.height)
-
-            # Draw current overlay and display
-            self.refresh_preview_overlay()
-            self.preview_widget.setStyleSheet("")  # Remove placeholder styling
-            
-        except Exception as e:
-            self.preview_widget.setText(f"Error loading preview: {str(e)}")
-            self.preview_widget.setStyleSheet("color: #e74c3c; font-style: italic; background-color: #343a40;")
-
-    def reconfigure_position(self):
-        if not self.template_pdf_path:
-            QMessageBox.information(self, "Preview", "Please select a template PDF first.")
+            width, height = float(page.rect.width), float(page.rect.height)
+        except Exception as exc:
+            if not initial:
+                QMessageBox.warning(self, "Template", f"Couldn't open this PDF.\n\n{exc}")
+            self.template_row.set_file(os.path.basename(path))
+            self.template_row.set_error(True, "Couldn't open this PDF")
             return
-        dialog = PositionPreviewDialog(self.template_pdf_path, self, initial_x=self.x_position, initial_y=self.y_position)
-        if dialog.exec() == QDialog.Accepted:
-            self.x_position = dialog.x_position
-            self.y_position = dialog.y_position
+        if self._template_doc is not None:
             try:
-                self.x_pos_edit.setText("" if self.x_position is None else str(int(self.x_position)))
-                self.y_pos_edit.setText(str(int(self.y_position)))
+                self._template_doc.close()
             except Exception:
                 pass
-            self.load_preview()
+        self._template_doc = doc
+        self.template_pdf_path = path
+        self.template_row.set_file(os.path.basename(path), describe_page(width, height))
+        self.canvas.page_w, self.canvas.page_h = width, height
+        for layer in self.layers:
+            if not 0 <= float(layer.get("y") or 0) <= height:
+                layer["y"] = round(height * 0.5, 1)
+            if layer.get("x") is not None and not 0 <= float(layer["x"]) <= width:
+                layer["x"] = None
+            ensure_layer_box(layer, width)
+        for sig in self.signatures:
+            self.ensure_sig_geometry(sig)
+        self.stage.setCurrentWidget(self.stage_view)
+        QTimer.singleShot(0, self.zoom_fit)
+        self._after_change()
+        self._queue_save()
 
-    def generate_certificates(self):
-        # Validate inputs
-        if not all([self.names_file_path, self.template_pdf_path, 
-                   self.output_folder_path, self.font_path]):
-            QMessageBox.warning(self, "Missing Information", 
-                              "Please fill in all required fields.")
-            self._show_required_feedback = True
-            self._update_required_feedback()
+    def set_default_font(self, path):
+        self.font_path = path
+        family = self.qt_family(path)
+        self.font_row.set_file(family or os.path.basename(path), "Default font for all text")
+        self.canvas.update()
+        self._refresh_layer_rows()
+        if self.popover.isVisible():
+            self.popover.sync_font()
+        self._after_change()
+        self._queue_save()
+
+    def set_output_folder(self, path):
+        self.output_folder_path = path
+        self.output_row.set_file(os.path.basename(path.rstrip("/\\")) or path, path)
+        self._after_change()
+        self._queue_save()
+
+    # ------------------------------------------------------- spreadsheet
+    def _load_sheet(self):
+        self._clear_history()
+        path = self.names_file_path
+        self.sheet_headers, self.sheet_rows, self.columns = [], [], []
+        error = None
+        if path:
+            if not os.path.exists(path):
+                error = "File not found"
+            else:
+                try:
+                    self.sheet_headers, self.sheet_rows = read_sheet(path)
+                    self.columns = profile_columns(self.sheet_headers, self.sheet_rows)
+                except Exception as exc:
+                    error = f"Couldn't read it: {exc}"
+        if self.sheet_headers:
+            self.layers = [l for l in self.layers if l["column"] in self.sheet_headers]
+        self._detected = detect_name_column(self.columns)
+        if self.sheet_headers and not self.layers and self._detected:
+            self._add_layer(self._detected["header"], refresh=False)
+        if self.sheet_headers and self.file_name_column not in self.sheet_headers:
+            self.file_name_column = self._detected["header"] if self._detected else None
+
+        if path and self.sheet_headers:
+            rows, cols = len(self.sheet_rows), len(self.sheet_headers)
+            self.names_row.set_file(os.path.basename(path),
+                                    f"{rows} row{'s' if rows != 1 else ''} · {cols} column{'s' if cols != 1 else ''}")
+        elif path:
+            self.names_row.set_file(os.path.basename(path))
+            self.names_row.set_error(True, error or "No columns found")
+        else:
+            self.names_row.set_empty()
+        self.preview_index = 0
+        self.close_popover()
+        self._rebuild_records()
+        self._rebuild_layer_rows()
+        self._update_detect_box()
+        self._after_change()
+
+    def column_info(self, header):
+        return next((c for c in self.columns if c["header"] == header), None)
+
+    def key_column(self):
+        if self.file_name_column and (not self.sheet_headers or self.file_name_column in self.sheet_headers):
+            return self.file_name_column
+        return self.layers[0]["column"] if self.layers else None
+
+    def _rebuild_records(self):
+        self.records = build_records(self.sheet_headers, self.sheet_rows, self.key_column()) if self.sheet_headers else []
+        if self.preview_index >= len(self.records):
+            self.preview_index = max(0, len(self.records) - 1)
+        self.name_by_btn.setText(self.key_column() or "—")
+        self.name_by_btn.setEnabled(bool(self.sheet_headers))
+
+    def current_record(self):
+        if not self.records:
+            return None
+        return self.records[min(self.preview_index, len(self.records) - 1)]
+
+    def layer_text(self, layer, record):
+        return layer_value(layer, record)
+
+    def _update_detect_box(self):
+        det = self._detected
+        self.detect_text.setVisible(bool(self.sheet_headers))
+        if not self.sheet_headers:
             return
-        
-        # Disable generate button and show progress
-        self.generate_btn.setEnabled(False)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self.status_label.setText("Starting generation...")
-        
-        # Start generation thread
-        try:
-            r, g, b, _ = self.text_color.getRgb()
-            tc_rgb = (float(r) / 255.0, float(g) / 255.0, float(b) / 255.0)
-        except Exception:
-            tc_rgb = (0.0, 0.0, 0.0)
-        self.generator_thread = CertificateGeneratorThread(
-            self.names_file_path, self.template_pdf_path, self.output_folder_path,
-            self.font_path, self.font_size, self.x_position, self.y_position, self.name_column,
-            text_color_rgb=tc_rgb
-        )
-        # Pass signatures (path/x/y/scale only) to the worker thread
-        try:
-            safe_sigs = []
-            for sig in (self.signatures or []):
-                path = sig.get("path")
-                if not path or not os.path.exists(path):
-                    continue
-                safe_sigs.append({
-                    "path": path,
-                    "x_pts": (float(sig.get("x_pts")) if sig.get("x_pts") is not None else None),
-                    "y_pts": (float(sig.get("y_pts")) if sig.get("y_pts") is not None else None),
-                    # Also include per-axis sizes when present for flexible scaling in generation
-                    "w_pts": (float(sig.get("w_pts")) if sig.get("w_pts") is not None else None),
-                    "h_pts": (float(sig.get("h_pts")) if sig.get("h_pts") is not None else None),
-                    "scale": float(sig.get("scale", 0.2)),
-                })
-            setattr(self.generator_thread, "signatures", safe_sigs)
-        except Exception:
-            pass
-        
-        self.generator_thread.progress_updated.connect(self.progress_bar.setValue)
-        self.generator_thread.status_updated.connect(self.status_label.setText)
-        self.generator_thread.finished.connect(self.on_generation_finished)
-        self.generator_thread.error_occurred.connect(self.on_generation_error)
-        
-        self.generator_thread.start()
+        if det is None:
+            self.detect_text.setText("No name column detected.")
+        elif any(l["column"] == det["header"] for l in self.layers):
+            self.detect_text.setText(f"Names detected in column {det['letter']}.")
+        else:
+            self.detect_text.setText(
+                f"Names detected in column {det['letter']} ({det['header']}). "
+                f"<a href='add' style='color:{C['accent_text']}; text-decoration:none;'>Add it</a>")
 
-    def on_generation_finished(self, message):
-        self.status_label.setText(message)
-        self.progress_bar.setVisible(False)
-        self.generate_btn.setEnabled(True)
-        QMessageBox.information(self, "Success", "Certificates generated successfully!")
+    def _add_detected(self):
+        if self._detected and not any(l["column"] == self._detected["header"] for l in self.layers):
+            self._add_layer(self._detected["header"])
 
-    def on_generation_error(self, error_message):
-        self.status_label.setText(f"❌ Error: {error_message}")
-        self.progress_bar.setVisible(False)
-        self.generate_btn.setEnabled(True)
-        QMessageBox.critical(self, "Error", error_message)
+    # ------------------------------------------------------------- layers
+    def _default_y(self, size):
+        page_h = self.canvas.page_h or 612.0
+        if not self.layers:
+            return round(page_h * 0.48, 1)
+        lowest = min(float(l.get("y") or 0) for l in self.layers)
+        y = lowest - max(size * 1.9, 26.0)
+        return round(y if y > size else page_h * 0.3, 1)
 
-    def _update_required_feedback(self):
-        """Show or hide *Required labels and red borders for empty required fields."""
-        if not getattr(self, "_show_required_feedback", False):
-            # Ensure cleared when not in required-feedback mode
-            self._set_required_state(self.names_edit, self.names_required_lbl, False)
-            self._set_required_state(self.template_edit, self.template_required_lbl, False)
-            self._set_required_state(self.output_edit, self.output_required_lbl, False)
-            self._set_required_state(self.font_edit, self.font_required_lbl, False)
+    def _add_layer(self, header, refresh=True, open_style=True):
+        info = self.column_info(header) or {}
+        layer = new_layer(header, info.get("kind", "text"), like=self.layers[0] if self.layers else None)
+        layer["y"] = self._default_y(layer["size"])
+        if refresh:
+            self.checkpoint()
+        self.layers.append(layer)
+        if refresh:
+            self._rebuild_records()
+            self._rebuild_layer_rows()
+            self._update_detect_box()
+            self._after_change()
+            self._queue_save()
+            if open_style:
+                QTimer.singleShot(0, lambda: self.open_popover(layer))
+        return layer
+
+    def remove_layer(self, layer):
+        if layer is None:
             return
-        self._set_required_state(self.names_edit, self.names_required_lbl, not bool(self.names_edit.text().strip()))
-        self._set_required_state(self.template_edit, self.template_required_lbl, not bool(self.template_edit.text().strip()))
-        self._set_required_state(self.output_edit, self.output_required_lbl, not bool(self.output_edit.text().strip()))
-        self._set_required_state(self.font_edit, self.font_required_lbl, not bool(self.font_edit.text().strip()))
+        self.checkpoint()
+        self.close_popover()
+        if self.canvas.selected and self.canvas.selected[1] is layer:
+            self.canvas.select(None)
+        self.layers = [l for l in self.layers if l is not layer]
+        self._rebuild_records()
+        self._rebuild_layer_rows()
+        self._update_detect_box()
+        self._after_change()
+        self._queue_save()
 
-    def _set_required_state(self, line_edit, label, is_required):
+    def _rebuild_layer_rows(self):
+        for row in self._layer_rows:
+            row.setParent(None)
+            row.deleteLater()
+        self._layer_rows = []
+        for layer in self.layers:
+            row = LayerRow(layer)
+            row.clicked.connect(lambda l=layer: self._on_row_clicked(l))
+            row.hovered.connect(lambda on, l=layer: self.canvas.set_external_hover(("text", l) if on else None))
+            self.layer_list.addWidget(row)
+            row.show()  # now, not on Qt's queued show, so the popover can measure it straight away
+            self._layer_rows.append(row)
+        self._refresh_layer_rows()
+        if not self.sheet_headers:
+            self.text_empty.setText("Choose a spreadsheet to list its columns.")
+        else:
+            self.text_empty.setText("No fields yet. Use Add to place a column.")
+        self.text_empty.setVisible(not self.layers)
+        self.add_btn.setEnabled(bool(self.columns))
+        count = len(self.layers)
+        self.text_card.count.setText(str(count) if count else "")
+
+    def _refresh_layer_rows(self):
+        record = self.current_record()
+        for row in self._layer_rows:
+            info = self.column_info(row.layer["column"]) or {}
+            detected = self._detected is not None and self._detected["header"] == row.layer["column"]
+            row.refresh(info.get("letter", ""), self.layer_text(row.layer, record), self.qt_family_for(row.layer), detected)
+        self._refresh_row_selection()
+
+    def _refresh_row_selection(self):
+        sel = self.canvas.selected
+        for row in self._layer_rows:
+            on = (self.popover.isVisible() and self.popover.layer is row.layer) or (
+                sel is not None and sel[0] == "text" and sel[1] is row.layer)
+            set_prop(row, "selected", bool(on))
+        for chip in self._sig_chips:
+            set_prop(chip, "selected", bool(sel is not None and sel[0] == "sig" and sel[1] is chip.sig))
+
+    def _row_for(self, layer):
+        return next((row for row in self._layer_rows if row.layer is layer), None)
+
+    def _on_row_clicked(self, layer):
+        if self.popover.isVisible() and self.popover.layer is layer:
+            self.close_popover()
+        else:
+            self.open_popover(layer)
+
+    def _show_add_menu(self):
+        placed = {l["column"] for l in self.layers}
+        available = [c for c in self.columns if c["header"] not in placed]
+        menu = style_menu(QMenu(self))
+        if not available:
+            action = menu.addAction("Every column is already on the certificate")
+            action.setEnabled(False)
+        for info in available:
+            def pick(header=info["header"]):
+                menu.close()
+                QTimer.singleShot(0, lambda: self._add_layer(header))
+            item = ColumnMenuItem(info, pick)
+            action = QWidgetAction(menu)
+            action.setDefaultWidget(item)
+            menu.addAction(action)
+        menu.exec(self.add_btn.mapToGlobal(QPoint(0, self.add_btn.height() + 4)))
+
+    def _show_name_by_menu(self):
+        if not self.sheet_headers:
+            return
+        menu = style_menu(QMenu(self))
+        current = self.key_column()
+        for header in self.sheet_headers:
+            action = menu.addAction(header)
+            action.setCheckable(True)
+            action.setChecked(header == current)
+            action.triggered.connect(lambda _=False, h=header: self._set_file_name_column(h))
+        menu.exec(self.name_by_btn.mapToGlobal(QPoint(0, self.name_by_btn.height() + 4)))
+
+    def _set_file_name_column(self, header):
+        if header != self.file_name_column:
+            self.checkpoint()
+        self.file_name_column = header
+        self.preview_index = 0
+        self._rebuild_records()
+        self._refresh_layer_rows()
+        self._after_change()
+        self._queue_save()
+
+    # ---------------------------------------------------------- popover
+    def open_popover(self, layer):
+        if layer is None or layer not in self.layers:
+            return
+        row = self._row_for(layer)
+        if row is None:
+            return
+        QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        self.side_scroll.ensureWidgetVisible(row, 0, 24)
+        was_visible = self.popover.isVisible()
+        self.popover.load(layer)
+        self.canvas.select(("text", layer))
+        self.popover.show()
+        self._position_popover()
+        self.popover.raise_()
+        if not was_visible:
+            end = self.popover.pos()
+            anim = QPropertyAnimation(self.popover, b"pos", self)
+            anim.setDuration(170)
+            anim.setStartValue(end - QPoint(10, 0))
+            anim.setEndValue(end)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.start()
+            self._pop_anim = anim
+        self._refresh_row_selection()
+
+    def close_popover(self):
+        if self.popover.isVisible():
+            self.popover.hide()
+            self.popover.layer = None
+            self._refresh_row_selection()
+
+    def _position_popover(self):
+        if not self.popover.isVisible() or self.popover.layer is None:
+            return
+        row = self._row_for(self.popover.layer)
+        if row is None:
+            return
+        root = self.centralWidget()
+        target = row.mapTo(root, QPoint(0, row.height() // 2)).y()
+        viewport = self.side_scroll.viewport()
+        top = viewport.mapTo(root, QPoint(0, 0)).y()
+        target = max(top + 14, min(target, top + viewport.height() - 14))
+        self.popover.place(self.sidebar.width() + 12, target, root.height())
+
+    def _on_escape(self):
+        if self.popover.isVisible():
+            self.close_popover()
+        else:
+            self.canvas.select(None)
+
+    # -------------------------------------------------------- undo / redo
+    def _snapshot(self):
+        return {"layers": [dict(l) for l in self.layers],
+                "signatures": [dict(s) for s in self.signatures],  # pixmaps are shared, never edited
+                "file_name_column": self.file_name_column}
+
+    def checkpoint(self, key=None, snapshot=None):
+        """Remember the fields and signatures just before a change. Changes with the same key
+        less than 1.5 s apart (a drag, a slider pull, arrow-key nudges) share one undo step."""
+        now = time.monotonic()
+        if key is not None and key == self._undo_key and now - self._undo_time < 1.5:
+            self._undo_time = now
+            return
+        self._undo.append(snapshot or self._snapshot())
+        del self._undo[:-200]
+        self._redo.clear()
+        self._undo_key, self._undo_time = key, now
+
+    def _clear_history(self):
+        self._undo.clear()
+        self._redo.clear()
+        self._undo_key = None
+
+    def undo(self):
+        if self._undo:
+            self._redo.append(self._snapshot())
+            self._apply_snapshot(self._undo.pop())
+
+    def redo(self):
+        if self._redo:
+            self._undo.append(self._snapshot())
+            self._apply_snapshot(self._redo.pop())
+
+    def _apply_snapshot(self, snap):
+        """Put a snapshot back, keeping the same field selected and its style menu open."""
+        self._undo_key = None
+        sel = self.canvas.selected
+        if sel is None:
+            sel_key = None
+        elif sel[0] == "text":
+            sel_key = ("text", sel[1]["column"])
+        else:
+            sel_key = ("sig", next((i for i, s in enumerate(self.signatures) if s is sel[1]), -1))
+        popover_column = self.popover.layer["column"] if self.popover.isVisible() and self.popover.layer else None
+
+        self.layers = [dict(l) for l in snap["layers"]]
+        self.signatures = [dict(s) for s in snap["signatures"]]
+        self.file_name_column = snap["file_name_column"]
+        self.canvas.selected = self.canvas.hover = self.canvas.external_hover = None
+        reopen = next((l for l in self.layers if l["column"] == popover_column), None)
+        if reopen is None:
+            self.close_popover()
+        self._rebuild_records()
+        self._rebuild_layer_rows()
+        self._rebuild_sig_chips()
+        self._update_detect_box()
+        self._after_change()
+        if reopen is not None:
+            self.popover.load(reopen)
+            self._position_popover()
+        if sel_key and sel_key[0] == "text":
+            match = next((l for l in self.layers if l["column"] == sel_key[1]), None)
+            self.canvas.select(("text", match) if match else None)
+        elif sel_key and 0 <= sel_key[1] < len(self.signatures):
+            self.canvas.select(("sig", self.signatures[sel_key[1]]))
+        self._refresh_row_selection()
+        self._queue_save()
+
+    def delete_selected(self):
+        """Delete or Backspace: remove the selected text field or signature. Text boxes being
+        typed in keep these keys for themselves."""
+        selected = self.canvas.selected
+        if selected is None and self.popover.isVisible() and self.popover.layer is not None:
+            selected = ("text", self.popover.layer)
+        if selected is None:
+            return
+        kind, obj = selected
+        if kind == "text":
+            self.remove_layer(obj)
+        else:
+            self.remove_signature(obj)
+
+    def on_layer_style_changed(self, layer):
+        self.canvas.update()
+        self._refresh_layer_rows()
+        if layer.get("column") == self.key_column():
+            self._update_nav()
+        if self.popover.isVisible() and self.popover.layer is layer:
+            self.popover.sync_position()
+        self._queue_save()
+
+    def on_canvas_object_moved(self):
+        if self.popover.isVisible():
+            self.popover.sync_position()
+
+    def set_layer_align(self, layer, align):
+        if layer.get("align") != align:
+            self.checkpoint()
+        layer["align"] = align
+        self.on_layer_style_changed(layer)
+
+    def center_layer(self, layer):
+        if layer is not None:
+            if layer.get("x") is not None:
+                self.checkpoint()
+            layer["x"] = None
+            self.on_layer_style_changed(layer)
+
+    # ------------------------------------------------------------- fonts
+    def qt_family(self, path):
+        if not path:
+            return None
+        if path not in self._family_cache:
+            family = None
+            try:
+                font_id = QFontDatabase.addApplicationFont(path)
+                if font_id != -1:
+                    families = QFontDatabase.applicationFontFamilies(font_id)
+                    family = families[0] if families else None
+            except Exception:
+                family = None
+            self._family_cache[path] = family
+        return self._family_cache[path]
+
+    def layer_font_path(self, layer):
+        path = (layer or {}).get("font") or self.font_path
+        return path if path and os.path.exists(path) else ""
+
+    def qt_family_for(self, layer):
+        return self.qt_family(self.layer_font_path(layer)) or "Arial"
+
+    def font_label_for(self, layer):
+        if layer.get("font"):
+            return self.qt_family(layer["font"]) or os.path.basename(layer["font"])
+        if self.font_path:
+            return f"Default · {self.qt_family(self.font_path) or os.path.basename(self.font_path)}"
+        return "Default font (choose one in Files)"
+
+    def show_font_menu(self, layer, button):
+        if layer is None:
+            return
+        menu = style_menu(QMenu(self))
+        default_name = (self.qt_family(self.font_path) or os.path.basename(self.font_path)) if self.font_path else None
+        action = menu.addAction(f"Default · {default_name}" if default_name else "Default font (not chosen yet)")
+        action.setCheckable(True)
+        action.setChecked(not layer.get("font"))
+        action.triggered.connect(lambda: self._set_layer_font(layer, ""))
+        choices = []
+        for path in list_bundled_fonts() + [l.get("font") for l in self.layers]:
+            if path and path not in choices and os.path.normcase(path) != os.path.normcase(self.font_path or ""):
+                choices.append(path)
+        if choices:
+            menu.addSeparator()
+        for path in choices:
+            action = menu.addAction(self.qt_family(path) or os.path.basename(path))
+            action.setCheckable(True)
+            action.setChecked(os.path.normcase(layer.get("font") or "") == os.path.normcase(path))
+            action.setToolTip(path)
+            action.triggered.connect(lambda _=False, p=path: self._set_layer_font(layer, p))
+        menu.addSeparator()
+        menu.addAction("Choose a font file…").triggered.connect(lambda: self._browse_layer_font(layer))
+        menu.exec(button.mapToGlobal(QPoint(0, button.height() + 4)))
+
+    def _browse_layer_font(self, layer):
+        start = os.path.dirname(layer.get("font") or self.font_path or "") or (str(FONTS_DIR) if FONTS_DIR.is_dir() else "")
+        path, _ = QFileDialog.getOpenFileName(self, f"Font for {layer['column']}", start, "Fonts (*.ttf *.otf);;All files (*)")
+        if path:
+            self._set_layer_font(layer, path)
+
+    def _set_layer_font(self, layer, path):
+        if (layer.get("font") or "") != (path or ""):
+            self.checkpoint()
+        layer["font"] = path or ""
+        if self.popover.layer is layer:
+            self.popover.sync_font()
+        self.on_layer_style_changed(layer)
+        self._after_change()
+
+    # -------------------------------------------------------- signatures
+    def ensure_sig_geometry(self, sig):
+        """Give a signature a size and place on the page (bottom right by default)."""
+        page_w, page_h = self.canvas.page_w, self.canvas.page_h
+        if not page_w or not page_h:
+            return False
+        pm = sig.get("pixmap")
+        ratio = pm.height() / max(pm.width(), 1) if pm is not None and not pm.isNull() else 0.4
+        if not sig.get("w_pts") or not sig.get("h_pts"):
+            fraction = max(0.02, min(float(sig.get("scale") or 0.2), 1.0))
+            sig["w_pts"] = page_w * fraction
+            sig["h_pts"] = sig["w_pts"] * ratio
+        if sig.get("x_pts") is None or sig.get("y_pts") is None:
+            sig["x_pts"] = page_w * 0.65
+            sig["y_pts"] = page_h * 0.25 + sig["h_pts"]
+        return True
+
+    def attach_signature(self, path=None):
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Add a signature or logo", "",
+                "Images or PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf);;All files (*)")
+        if not path:
+            return
         try:
-            line_edit.setProperty("required", True if is_required else False)
-            line_edit.style().unpolish(line_edit)
-            line_edit.style().polish(line_edit)
-            label.setVisible(bool(is_required))
+            pm = load_signature_pixmap(path)
         except Exception:
-            pass
+            pm = None
+        if pm is None or pm.isNull():
+            QMessageBox.warning(self, "Signature", "Couldn't open that file as an image.")
+            return
+        sig = {"path": path, "pixmap": pm, "x_pts": None, "y_pts": None, "scale": 0.2, "w_pts": None, "h_pts": None}
+        self.checkpoint()
+        self.signatures.append(sig)
+        self.ensure_sig_geometry(sig)
+        self._rebuild_sig_chips()
+        if self.canvas.has_page():
+            self.canvas.select(("sig", sig))
+            self.canvas.setFocus()
+        self._after_change()
+        self._queue_save()
 
-    # Live clearing of required state on user input
-    def on_names_text_changed(self, text):
-        t = (text or "").strip()
-        # Keep model in sync with UI text
-        self.names_file_path = t if t else ""
-        if t:
-            self._set_required_state(self.names_edit, self.names_required_lbl, False)
-        self._update_required_feedback()
-        # Persist state
-        self._save_session_data()
+    def remove_signature(self, sig):
+        self.checkpoint()
+        if self.canvas.selected and self.canvas.selected[1] is sig:
+            self.canvas.select(None)
+        self.signatures = [s for s in self.signatures if s is not sig]
+        self._rebuild_sig_chips()
+        self.canvas.update()
+        self._after_change()
+        self._queue_save()
 
-    def on_template_text_changed(self, text):
-        t = (text or "").strip()
-        # Keep model in sync with UI text
-        self.template_pdf_path = t if t else ""
-        if t:
-            self._set_required_state(self.template_edit, self.template_required_lbl, False)
-        self._update_required_feedback()
-        # Persist state
-        self._save_session_data()
+    def _rebuild_sig_chips(self):
+        for chip in self._sig_chips:
+            chip.setParent(None)
+            chip.deleteLater()
+        self._sig_chips = []
+        for sig in self.signatures:
+            chip = SignatureChip(sig)
+            chip.clicked.connect(lambda s=sig: self._select_signature(s))
+            chip.remove_clicked.connect(lambda s=sig: self.remove_signature(s))
+            self.sig_list.addWidget(chip)
+            chip.show()
+            self._sig_chips.append(chip)
+        self.sig_empty.setVisible(not self.signatures)
+        self._refresh_row_selection()
 
-    def on_output_text_changed(self, text):
-        t = (text or "").strip()
-        # Keep model in sync with UI text
-        self.output_folder_path = t if t else ""
-        if t:
-            self._set_required_state(self.output_edit, self.output_required_lbl, False)
-        self._update_required_feedback()
-        # Persist state
-        self._save_session_data()
+    def _select_signature(self, sig):
+        self.close_popover()
+        if self.canvas.has_page():
+            self.canvas.select(("sig", sig))
+            self.canvas.setFocus()
 
-    def on_font_text_changed(self, text):
-        t = (text or "").strip()
-        # Keep model in sync with UI text
-        self.font_path = t if t else ""
-        if t:
-            self._set_required_state(self.font_edit, self.font_required_lbl, False)
-        self._update_required_feedback()
-        # Persist state
-        self._save_session_data()
+    def _on_canvas_selection(self):
+        sel = self.canvas.selected
+        if sel and sel[0] == "text" and self.popover.isVisible() and self.popover.layer is not sel[1]:
+            self.open_popover(sel[1])
+        elif sel and sel[0] == "sig":
+            self.close_popover()
+        self._refresh_row_selection()
+
+    # ------------------------------------------------------------ preview
+    def _render_page(self):
+        doc = self._template_doc
+        if doc is None:
+            return
+        try:
+            page = doc.load_page(0)
+            dpr = max(1.0, float(self.canvas.devicePixelRatioF()))
+            longest = max(float(page.rect.width), float(page.rect.height), 1.0)
+            scale = min(self.canvas.zoom * dpr, 9000.0 / longest)
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+            self.canvas.set_page(QPixmap.fromImage(image), float(page.rect.width), float(page.rect.height))
+        except Exception as exc:
+            self._set_status(f"Couldn't draw the template: {exc}", "error")
+
+    def set_zoom(self, zoom, anchor=None):
+        if not self.canvas.page_w:
+            return
+        zoom = max(0.15, min(4.0, zoom))
+        self._fit_mode = False
+        hbar = self.preview_scroll.horizontalScrollBar()
+        vbar = self.preview_scroll.verticalScrollBar()
+        viewport = self.preview_scroll.viewport()
+        if anchor is None:
+            anchor = QPointF(hbar.value() + viewport.width() / 2.0, vbar.value() + viewport.height() / 2.0)
+        in_view = anchor - QPointF(hbar.value(), vbar.value())
+        old_rect, old_zoom = self.canvas.page_rect(), self.canvas.zoom
+        page_pt = ((anchor.x() - old_rect.left()) / old_zoom, (anchor.y() - old_rect.top()) / old_zoom)
+        self.canvas.set_zoom(zoom)
+        size = self.canvas.content_size()
+        self.canvas.resize(max(viewport.width(), size.width()), max(viewport.height(), size.height()))
+        new_rect = self.canvas.page_rect()
+        hbar.setValue(int(round(new_rect.left() + page_pt[0] * zoom - in_view.x())))
+        vbar.setValue(int(round(new_rect.top() + page_pt[1] * zoom - in_view.y())))
+        self._update_zoom_label()
+        self._render_timer.start(90)
+        QTimer.singleShot(0, self._position_overlays)
+
+    def zoom_by(self, factor, anchor=None):
+        self.set_zoom(self.canvas.zoom * factor, anchor)
 
     def on_zoom_in(self):
-        self.preview_zoom = min(self.preview_zoom * 1.2, 4.0)
-        self.zoom_drag_bar.set_zoom(self.preview_zoom)
-        self.load_preview()
-        QTimer.singleShot(0, self.position_nav_buttons)
+        self.zoom_by(1.2)
 
     def on_zoom_out(self):
-        self.preview_zoom = max(self.preview_zoom / 1.2, 0.4)
-        self.zoom_drag_bar.set_zoom(self.preview_zoom)
-        self.load_preview()
-        QTimer.singleShot(0, self.position_nav_buttons)
+        self.zoom_by(1 / 1.2)
 
-    def on_zoom_changed(self, zoom_value):
-        self.preview_zoom = zoom_value
-        self.load_preview()
-        QTimer.singleShot(0, self.position_nav_buttons)
-
-    def on_preview_wheel(self, event):
-        """Handle mouse wheel events for pinch-to-zoom"""
-        if event.modifiers() & Qt.ControlModifier:
-            # Ctrl + wheel for zooming
-            delta = event.angleDelta().y()
-            if delta > 0:
-                # Zoom in
-                self.preview_zoom = min(self.preview_zoom * 1.1, 4.0)
-            else:
-                # Zoom out
-                self.preview_zoom = max(self.preview_zoom / 1.1, 0.4)
-            
-            # Update zoom controls
-            try:
-                self.zoom_drag_bar.set_zoom(self.preview_zoom)
-            except Exception:
-                pass
-            
-            # Reload preview with new zoom
-            self.load_preview()
-            
-            # Accept the event to prevent scrolling
-            event.accept()
-        else:
-            # Let normal scrolling happen
-            event.ignore()
-
-    # Panning handlers
-    def on_preview_press(self, event):
-        if event.buttons() & Qt.LeftButton:
-            pt_content = self._event_content_pos(event)
-            content_x = pt_content.x()
-            content_y = pt_content.y()
-            # If mouse down on a signature frame, start dragging that signature
-            drag_index = -1
-            for b in self._signature_bounds:
-                if QRect(b["x"], b["y"], b["w"], b["h"]).contains(QPoint(content_x, content_y)):
-                    drag_index = b["index"]
-                    # store offset as half-size so cursor stays centered while dragging
-                    self._drag_sig_offset = QPoint(int(b["w"] / 2), int(b["h"] / 2))
-                    break
-            if drag_index != -1:
-                self._drag_sig_index = drag_index
-                self.preview_scroll.setCursor(Qt.SizeAllCursor)
-            else:
-                self._panning = True
-                self._pan_start = QPoint(content_x, content_y)
-                self.preview_scroll.setCursor(Qt.ClosedHandCursor)
-
-    def on_preview_move(self, event):
-        # Hover detection for signature frames
-        try:
-            if self._signature_bounds:
-                pt = self._event_content_pos(event)
-                hover_index = -1
-                for b in self._signature_bounds:
-                    if QRect(b["x"], b["y"], b["w"], b["h"]).contains(pt):
-                        hover_index = b["index"]
-                        break
-                if hover_index != self._sig_hover_index:
-                    self._sig_hover_index = hover_index
-                    self.refresh_preview_overlay()
-                # Update cursor on hover: SizeAll over a signature box, Arrow otherwise
-                if self._sig_hover_index != -1 and self._drag_sig_index == -1 and not self._panning:
-                    try:
-                        self.preview_scroll.setCursor(Qt.SizeAllCursor)
-                    except Exception:
-                        pass
-                elif self._drag_sig_index == -1 and not self._panning:
-                    try:
-                        self.preview_scroll.unsetCursor()
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        if self._drag_sig_index != -1 and self._signature_bounds:
-            # Move signature with cursor
-            pt_content = self._event_content_pos(event)
-            content_x = pt_content.x()
-            content_y = pt_content.y()
-            try:
-                sig = self.signatures[self._drag_sig_index]
-                # Convert from px back to PDF pts using scale
-                pdf_width_pts = float(self._pdf_page_width_pts or 1.0)
-                pdf_height_pts = float(self._pdf_page_height_pts or 1.0)
-                base = self._base_pixmap or self.preview_widget.pixmap()
-                if pdf_width_pts > 0 and pdf_height_pts > 0 and base is not None and not base.isNull():
-                    # Use the currently displayed pixmap to avoid offset issues
-                    scale_x = base.width() / pdf_width_pts
-                    scale_y = base.height() / pdf_height_pts
-                    # Map point relative to preview widget contents
-                    # content_x/content_y is the cursor; we want top-left = cursor - half signature size
-                    # Retrieve current signature scaled size from bounds
-                    b = next((bb for bb in self._signature_bounds if bb["index"] == self._drag_sig_index), None)
-                    half_w = int((b["w"]) / 2) if b else self._drag_sig_offset.x()
-                    half_h = int((b["h"]) / 2) if b else self._drag_sig_offset.y()
-                    new_x_px = max(0, min(base.width(), content_x - half_w))
-                    new_y_px = max(0, min(base.height(), content_y - half_h))
-                    sig["x_pts"] = float(new_x_px / scale_x)
-                    sig["y_pts"] = float((base.height() - new_y_px) / scale_y)
-                    self.refresh_preview_overlay()
-            except Exception:
-                pass
-        elif self._panning and self._pan_start is not None:
-            current = event.position().toPoint()
-            delta = current - self._pan_start
-            bar_h = self.preview_scroll.horizontalScrollBar()
-            bar_v = self.preview_scroll.verticalScrollBar()
-            bar_h.setValue(bar_h.value() - delta.x())
-            bar_v.setValue(bar_v.value() - delta.y())
-            self._pan_start = current
-
-    def on_preview_release(self, event):
-        if self._drag_sig_index != -1:
-            self._drag_sig_index = -1
-            self.preview_scroll.unsetCursor()
-        else:
-            self._panning = False
-            self.preview_scroll.unsetCursor()
-
-    def position_zoom_overlay(self):
-        """Position the zoom overlay at the bottom-right of the preview scroll area"""
-        if self.zoom_overlay and self.preview_scroll:
-            viewport = self.preview_scroll.viewport()
-            x = viewport.width() - self.zoom_overlay.width() - 10  # Right margin
-            y = viewport.height() - self.zoom_overlay.height() - 10  # Bottom margin
-            self.zoom_overlay.move(x, y)
-
-    def position_nav_buttons(self):
-        """Position left/right navigation buttons centered vertically on the preview viewport"""
-        if not self.preview_scroll:
+    def zoom_fit(self):
+        if not self.canvas.page_w:
             return
+        self._fit_mode = True
         viewport = self.preview_scroll.viewport()
-        center_y = max((viewport.height() // 2) - (self.nav_left_btn.height() // 2), 10)
-        left_x = 10
-        right_x = viewport.width() - self.nav_right_btn.width() - 10
-        try:
-            self.nav_left_btn.move(left_x, center_y)
-            self.nav_right_btn.move(right_x, center_y)
-        except Exception:
-            pass
+        margin = self.canvas.MARGIN
+        zoom = min((viewport.width() - 2 * margin) / self.canvas.page_w,
+                   (viewport.height() - 2 * margin) / self.canvas.page_h)
+        self.canvas.set_zoom(max(0.15, min(4.0, zoom)))
+        self._render_page()
+        self._update_zoom_label()
+        QTimer.singleShot(0, self._position_overlays)
 
-    def _event_content_pos(self, event):
-        """Map a mouse event position to pixmap content coordinates inside the preview label.
-        Accounts for any centering/padding so dragging aligns with the image frame.
-        """
-        try:
-            pt = event.position().toPoint()
-        except Exception:
-            pt = event.pos()
-        x = pt.x()
-        y = pt.y()
-        try:
-            pix = self.preview_widget.pixmap()
-            if pix is not None and not pix.isNull():
-                # If label is larger than pixmap due to layout, compute top-left offset
-                x0 = max(0, (self.preview_widget.width() - pix.width()) // 2)
-                y0 = max(0, (self.preview_widget.height() - pix.height()) // 2)
-                x -= x0
-                y -= y0
-                # Clamp to pixmap bounds
-                x = max(0, min(pix.width(), x))
-                y = max(0, min(pix.height(), y))
-        except Exception:
-            pass
-        return QPoint(int(x), int(y))
-
-    def update_nav_buttons(self):
-        """Update visibility and enabled state of navigation buttons based on available names"""
-        count = len(self.preview_names)
-        try:
-            if not self.template_pdf_path or count == 0:
-                self.nav_left_btn.setVisible(False)
-                self.nav_right_btn.setVisible(False)
-                return
-            if count == 1:
-                # Only one certificate → no navigation
-                self.nav_left_btn.setVisible(False)
-                self.nav_right_btn.setVisible(False)
-                return
-            # Multiple certificates → show based on index
-            show_left = self.preview_index > 0
-            show_right = self.preview_index < (count - 1)
-            self.nav_left_btn.setVisible(show_left)
-            self.nav_right_btn.setVisible(show_right)
-            # Enable states mirror visibility (not strictly necessary but consistent)
-            self.nav_left_btn.setEnabled(show_left)
-            self.nav_right_btn.setEnabled(show_right)
-            self.position_nav_buttons()
-        except Exception:
-            pass
+    def pan_preview(self, delta):
+        hbar = self.preview_scroll.horizontalScrollBar()
+        vbar = self.preview_scroll.verticalScrollBar()
+        hbar.setValue(int(hbar.value() - delta.x()))
+        vbar.setValue(int(vbar.value() - delta.y()))
 
     def on_prev_preview(self):
         if self.preview_index > 0:
             self.preview_index -= 1
-            self.update_nav_buttons()
-            self.refresh_preview_overlay()
+            self._after_record_change()
 
     def on_next_preview(self):
-        if self.preview_index < len(self.preview_names) - 1:
+        if self.preview_index < len(self.records) - 1:
             self.preview_index += 1
-            self.update_nav_buttons()
-            self.refresh_preview_overlay()
+            self._after_record_change()
 
-    def on_name_column_changed(self, text):
-        self.name_column = text or "Name"
-        self._build_preview_names()
-        self.preview_index = 0
-        self.update_nav_buttons()
-        if self.template_pdf_path:
-            if self._base_pixmap is not None:
-                self.refresh_preview_overlay()
-            else:
-                self.load_preview()
-        # Save session data
-        self._save_session_data()
+    def _after_record_change(self):
+        self.canvas.update()
+        self._refresh_layer_rows()
+        self._update_nav()
+        if self.popover.isVisible() and self.popover.layer is not None:
+            value = self.layer_text(self.popover.layer, self.current_record())
+            self.popover.subtitle.setText(value or "Empty in this row")
 
-    def _build_preview_names(self):
-        """Build the in-memory list of names from the selected column, stopping at first blank."""
-        self.preview_names = []
-        try:
-            if not self.names_file_path or not os.path.exists(self.names_file_path):
-                return
-            if self.names_file_path.endswith(".xlsx"):
-                names_df = pd.read_excel(self.names_file_path)
-            else:
-                names_df = pd.read_csv(self.names_file_path)
-            if self.name_column in names_df.columns:
-                for cell in names_df[self.name_column]:
-                    if pd.isna(cell) or (isinstance(cell, str) and cell.strip() == ""):
-                        break
-                    self.preview_names.append(str(cell).strip())
-        except Exception:
-            # Leave preview_names empty on failure
-            self.preview_names = []
-        # Clamp index
-        if self.preview_index >= len(self.preview_names):
-            self.preview_index = 0
+    # --------------------------------------------------------- generation
+    def _validate(self):
+        problems = []
+        if not self.names_file_path or not os.path.exists(self.names_file_path):
+            self.names_row.set_error(True)
+            problems.append("Choose the spreadsheet with the names.")
+        if not self.template_pdf_path or not os.path.exists(self.template_pdf_path):
+            self.template_row.set_error(True)
+            problems.append("Choose the certificate template (a PDF).")
+        if not self.output_folder_path or not os.path.isdir(self.output_folder_path):
+            self.output_row.set_error(True)
+            problems.append("Choose where to save the certificates.")
+        if not self.layers:
+            problems.append("Add at least one column to the certificate.")
+        elif any(not self.layer_font_path(l) for l in self.layers):
+            self.font_row.set_error(True, "Needed for the text")
+            problems.append("Choose a font for the text.")
+        if self.sheet_headers and self.layers and not self.records:
+            problems.append(f"Column '{self.key_column()}' has no rows to print.")
+        return problems
 
-    def refresh_preview_overlay(self):
-        """Redraw overlay text for the current preview index on top of base pixmap, fast."""
-        if self._base_pixmap is None:
+    def generate_certificates(self):
+        if self.generator_thread is not None and self.generator_thread.isRunning():
             return
-        pixmap = self._base_pixmap.copy()
-        try:
-            self._signature_bounds = []
-            if self.font_path and os.path.exists(self.font_path) and self.preview_names:
-                current_name = self.preview_names[self.preview_index]
-                current_name = capitalize_each_word_preserving_rest(current_name)
-                temp_font_id = QFontDatabase.addApplicationFont(self.font_path)
-                font_family = "Arial"  # Default fallback
-                if temp_font_id != -1:
-                    families = QFontDatabase.applicationFontFamilies(temp_font_id)
-                    if families:
-                        font_family = families[0]  # Use user-selected font for main preview
-                painter = QPainter(pixmap)
-                # Determine scale between PDF points and preview pixels
-                pdf_height_pts = float(self._pdf_page_height_pts or 1.0)
-                scale_y = pixmap.height() / pdf_height_pts
-                pdf_width_pts = float(self._pdf_page_width_pts or 1.0)
-                scale_x = pixmap.width() / pdf_width_pts if pdf_width_pts > 0 else scale_y
-                preview_font_px = max(int(self.font_size * scale_y), 1)
-                font = QFont(font_family)
-                font.setPixelSize(preview_font_px)
-                painter.setFont(font)
-                try:
-                    painter.setPen(QPen(self.text_color if hasattr(self, 'text_color') else Qt.black, 2))
-                except Exception:
-                    painter.setPen(QPen(Qt.black, 2))
-                # X position: center if None, else map from PDF points to pixels
-                if self.x_position is None:
-                    center_x = pixmap.width() // 2
-                else:
-                    center_x = int(self.x_position * (pixmap.width() / max(pdf_width_pts, 1.0)))
-                preview_y = pixmap.height() - int(self.y_position * scale_y)
-                text_rect = painter.fontMetrics().boundingRect(current_name)
-                painter.drawText(center_x - text_rect.width() // 2, preview_y, current_name)
-                # Draw signatures (optional) with frames
-                if getattr(self, "signatures", None):
-                    for idx, sig in enumerate(self.signatures):
-                        spix = sig.get("pixmap")
-                        if spix is None or spix.isNull():
-                            continue
-                        # Use per-axis flexible scaling if present
-                        w_pts = sig.get("w_pts")
-                        h_pts = sig.get("h_pts")
-                        if w_pts and h_pts:
-                            target_w = max(1, int(float(w_pts) * scale_x))
-                            target_h = max(1, int(float(h_pts) * scale_y))
-                            spix_scaled = spix.scaled(target_w, target_h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-                        else:
-                            scale_fraction = float(sig.get("scale", 0.2))
-                            # Target width based on page width
-                            target_w = int(pixmap.width() * max(min(scale_fraction, 1.0), 0.02))
-                            if target_w <= 0:
-                                continue
-                            ratio = spix.height() / max(spix.width(), 1)
-                            target_h = max(1, int(target_w * ratio))
-                            spix_scaled = spix.scaled(target_w, target_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                        if sig.get("x_pts") is None or sig.get("y_pts") is None:
-                            # Default placement if not configured yet (centered under cursor on first attach)
-                            x_px = int(pixmap.width() * 0.65)
-                            y_px = int(pixmap.height() * 0.25)
-                        else:
-                            # Stored x/y are top-left; draw at those
-                            x_px = int(float(sig["x_pts"]) * scale_x)
-                            y_px = pixmap.height() - int(float(sig["y_pts"]) * scale_y)
-                        painter.drawPixmap(x_px, y_px, spix_scaled)
-                        # Frame with subtle shadow and hover glow
-                        frame_rect = QRect(x_px, y_px, spix_scaled.width(), spix_scaled.height())
-                        painter.setBrush(Qt.NoBrush)
-                        # shadow
-                        shadow_pen = QPen(QColor(0,0,0,120), 3)
-                        painter.setPen(shadow_pen)
-                        painter.drawRoundedRect(frame_rect.adjusted(1,1,1,1), 6, 6)
-                        # base/hover
-                        base_pen = QPen(QColor(230,230,230,190), 1)
-                        hover_pen = QPen(QColor("#7B2CBF"), 2)
-                        painter.setPen(hover_pen if idx == self._sig_hover_index else base_pen)
-                        painter.drawRoundedRect(frame_rect, 6, 6)
-                        # Track bounds for hover detection
-                        self._signature_bounds.append({"x": x_px, "y": y_px, "w": spix_scaled.width(), "h": spix_scaled.height(), "index": idx})
-                painter.end()
-        except Exception:
-            pass
-        # Display
-        self.preview_widget.setPixmap(pixmap)
-        self.preview_widget.resize(pixmap.size())
-        self.update_nav_buttons()
+        self.close_popover()
+        problems = self._validate()
+        if problems:
+            self._set_status(problems[0], "error")
+            return
+        layers = []
+        for layer in self.layers:
+            ensure_layer_box(layer, self.canvas.page_w)
+            spec = {key: layer.get(key) for key in LAYER_KEYS}
+            spec["font"] = self.layer_font_path(layer)
+            layers.append(spec)
+        signatures = []
+        for sig in self.signatures:
+            if sig.get("path") and os.path.exists(sig["path"]) and self.ensure_sig_geometry(sig):
+                signatures.append({k: sig.get(k) for k in ("path", "x_pts", "y_pts", "w_pts", "h_pts")})
+        self.generator_thread = CertificateGeneratorThread(
+            self.names_file_path, self.template_pdf_path, self.output_folder_path,
+            layers, self.key_column(), signatures)
+        self.generator_thread.progress_updated.connect(self.progress_bar.setValue)
+        self.generator_thread.status_updated.connect(lambda text: self._set_status(text))
+        self.generator_thread.completed.connect(self._on_generation_done)
+        self.generator_thread.error_occurred.connect(self._on_generation_error)
+        self.generate_btn.setEnabled(False)
+        self.generate_btn.setText("Generating…")
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self._set_status("Starting…")
+        self.generator_thread.start()
+
+    def _reset_generate_ui(self):
+        self.generate_btn.setEnabled(True)
+        self.generate_btn.setText(GENERATE_LABEL)
+        self.progress_bar.setVisible(False)
+
+    def _on_generation_done(self, folder, total):
+        self._reset_generate_ui()
+        plural = "s" if total != 1 else ""
+        where = os.path.basename(folder.rstrip("/\\")) or folder
+        self._set_status(f"Saved {total} certificate{plural} to {where}.", "ok")
+        box = QMessageBox(self)
+        box.setWindowTitle("Done")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"{total} certificate{plural} saved.")
+        open_btn = box.addButton("Open folder", QMessageBox.AcceptRole)
+        box.addButton("Close", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            self.open_output_folder()
+
+    def _on_generation_error(self, message):
+        self._reset_generate_ui()
+        self._set_status(f"Couldn't finish: {message}", "error")
+        QMessageBox.critical(self, "Error", message)
 
     def open_output_folder(self):
         if not self.output_folder_path or not os.path.isdir(self.output_folder_path):
-            QMessageBox.information(self, "Open Folder", 
-                                  "Please select a valid output folder first.")
+            QMessageBox.information(self, "Open folder", "Choose an output folder first.")
             return
-        
         try:
             if sys.platform.startswith("win"):
                 os.startfile(self.output_folder_path)
@@ -3704,14 +3945,207 @@ class CertificateGeneratorApp(QMainWindow):
                 subprocess.Popen(["open", self.output_folder_path])
             else:
                 subprocess.Popen(["xdg-open", self.output_folder_path])
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Could not open folder: {str(e)}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Couldn't open the folder: {exc}")
+
+    # -------------------------------------------------------- status bits
+    def _set_status(self, text, state=""):
+        self.status_label.setText(text)
+        set_prop(self.status_label, "state", state)
+
+    def _after_change(self):
+        """Refresh everything that depends on the files, fields and rows."""
+        self.sig_card.count.setText(str(len(self.signatures)) if self.signatures else "")
+        if self.font_path:
+            self.font_row.set_error(False)
+        self._update_overlays()
+        self.canvas.update()
+        if self.generator_thread is not None and self.generator_thread.isRunning():
+            return
+        if not self.names_file_path:
+            self._set_status("Start by choosing a spreadsheet and a template.")
+        elif not self.template_pdf_path:
+            self._set_status("Now choose the certificate template.")
+        elif not self.layers:
+            self._set_status("Add a column to place it on the certificate.")
+        elif not self.font_path and not all(l.get("font") for l in self.layers):
+            self._set_status("Choose a font for the text.")
+        elif not self.output_folder_path:
+            self._set_status("Choose where to save the certificates.")
+        else:
+            n = len(self.records)
+            self._set_status(f"{n} certificate{'s' if n != 1 else ''} ready.")
+
+    # ------------------------------------------------------------ session
+    def _queue_save(self):
+        self._save_timer.start()
+
+    def _load_session_data(self):
+        """Load saved paths and fields. Sessions from v3.1 (one name field) are upgraded."""
+        try:
+            data = load_session_data()
+            if not isinstance(data, dict):
+                return
+
+            def existing(path):
+                return path if isinstance(path, str) and path and os.path.exists(path) else ""
+
+            self.names_file_path = existing(data.get("names_file_path"))
+            self.template_pdf_path = existing(data.get("template_pdf_path"))
+            out = data.get("output_folder_path")
+            self.output_folder_path = out if isinstance(out, str) and out and os.path.isdir(out) else ""
+            self.font_path = existing(data.get("font_path"))
+
+            layers = [layer for layer in (sanitize_layer(d) for d in (data.get("layers") or [])) if layer]
+            legacy_column = data.get("name_column")
+            if not layers and "layers" not in data and isinstance(legacy_column, str) and legacy_column:
+                legacy = new_layer(legacy_column, "name")
+                try:
+                    legacy["size"] = int(max(4, min(400, int(data.get("font_size", 30)))))
+                    legacy["y"] = float(data.get("y_position", 300))
+                    legacy["x"] = None if data.get("x_position") is None else float(data["x_position"])
+                except (TypeError, ValueError):
+                    pass
+                colour = data.get("text_color")
+                if isinstance(colour, str) and QColor(colour).isValid():
+                    legacy["color"] = QColor(colour).name().upper()
+                layers = [legacy]
+                self.file_name_column = legacy_column
+            self.layers = layers
+            name_by = data.get("file_name_column")
+            if isinstance(name_by, str) and name_by:
+                self.file_name_column = name_by
+
+            for item in data.get("signatures") or []:
+                path = existing((item or {}).get("path"))
+                if not path:
+                    continue
+                try:
+                    pm = load_signature_pixmap(path)
+                except Exception:
+                    continue
+                if pm.isNull():
+                    continue
+
+                def number(key):
+                    try:
+                        return None if item.get(key) is None else float(item[key])
+                    except (TypeError, ValueError):
+                        return None
+
+                self.signatures.append({"path": path, "pixmap": pm, "x_pts": number("x_pts"), "y_pts": number("y_pts"),
+                                        "scale": number("scale") or 0.2, "w_pts": number("w_pts"), "h_pts": number("h_pts")})
+        except Exception:
+            pass
+
+    def _save_session_data(self):
+        try:
+            save_session_data({
+                "names_file_path": self.names_file_path,
+                "template_pdf_path": self.template_pdf_path,
+                "output_folder_path": self.output_folder_path,
+                "font_path": self.font_path,
+                "layers": [{key: layer.get(key) for key in LAYER_KEYS} for layer in self.layers],
+                "file_name_column": self.file_name_column,
+                "signatures": [{key: sig.get(key) for key in ("path", "x_pts", "y_pts", "scale", "w_pts", "h_pts")}
+                               for sig in self.signatures],
+            })
+        except Exception:
+            pass
+
+    def _restore_session_ui(self):
+        try:
+            if self.font_path:
+                self.font_row.set_file(self.qt_family(self.font_path) or os.path.basename(self.font_path),
+                                       "Default font for all text")
+            if self.output_folder_path:
+                self.output_row.set_file(os.path.basename(self.output_folder_path.rstrip("/\\")) or self.output_folder_path,
+                                         self.output_folder_path)
+            self._load_sheet()
+            self._rebuild_sig_chips()
+            if self.template_pdf_path:
+                self.set_template(self.template_pdf_path, initial=True)
+            self._after_change()
+        except Exception as exc:
+            self._set_status(f"Couldn't restore the last session: {exc}", "error")
+
+    # ------------------------------------------------------------- events
+    def _inside_popover_zone(self, widget):
+        while widget is not None:
+            if widget is self.popover or widget is self.canvas or isinstance(widget, (LayerRow, FloatPill)):
+                return True
+            widget = widget.parentWidget()
+        return False
+
+    def eventFilter(self, obj, event):
+        etype = event.type()
+        if etype == QEvent.MouseButtonPress:
+            popover = getattr(self, "popover", None)
+            if (popover is not None and popover.isVisible() and isinstance(obj, QWidget)
+                    and obj.window() is self and not self._inside_popover_zone(obj)):
+                self.close_popover()
+        elif etype == QEvent.Resize and obj is getattr(self, "stage_view", None):
+            QTimer.singleShot(0, self._position_overlays)
+            if self._fit_mode and self.canvas.page_w:
+                self._refit_timer.start()
+        return False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "popover", None) is not None and self.popover.isVisible():
+            QTimer.singleShot(0, self._position_popover)
+
+    def closeEvent(self, event):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save_session_data()
+        super().closeEvent(event)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            exts = SHEET_EXTS + FONT_EXTS + IMAGE_EXTS + (".pdf",)
+            if any(u.isLocalFile() and os.path.splitext(u.toLocalFile())[1].lower() in exts
+                   for u in event.mimeData().urls()):
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event):
+        target = self.childAt(event.position().toPoint())
+        onto_signatures = target is not None and (target is self.sig_card or self.sig_card.isAncestorOf(target))
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            ext = os.path.splitext(path)[1].lower()
+            if ext in SHEET_EXTS:
+                self.set_names_file(path)
+            elif ext in FONT_EXTS:
+                self.set_default_font(path)
+            elif ext in IMAGE_EXTS or (ext == ".pdf" and onto_signatures):
+                self.attach_signature(path)
+            elif ext == ".pdf":
+                self.set_template(path)
+        event.acceptProposedAction()
 
 
 def main():
+    status("Opening Certificate Generator...")
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")  # Modern Qt style
-    
+    app.setStyle("Fusion")
+    try:
+        app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    except Exception:
+        pass
+    app.setPalette(theme_palette())
+    try:
+        ui_font = QFont()
+        ui_font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Inter", "Helvetica Neue", "Arial"])
+        ui_font.setPixelSize(13)
+        app.setFont(ui_font)
+    except Exception:
+        pass
+
     # Set application properties
     app.setApplicationName("Certificate Generator")
     try:
@@ -3719,22 +4153,22 @@ def main():
     except Exception:
         app.setApplicationVersion("3.0")
     app.setOrganizationName("Certificate Tools")
-    
+
     window = CertificateGeneratorApp()
     window.show()
-    
+
     # Run only the interactive updater shortly after UI shows
     try:
         QTimer.singleShot(200, lambda: check_for_updates_on_startup(window))
     except Exception:
         pass
-    
+
     # Print on exit
     try:
         app.aboutToQuit.connect(_print_exit_and_wait)
     except Exception:
         pass
-    
+
     sys.exit(app.exec())
 
 
