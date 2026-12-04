@@ -14,6 +14,9 @@ import threading
 import re
 import math
 import datetime
+import zipfile
+import posixpath
+import xml.etree.ElementTree as ET
 
 
 # --- Console output: a coloured banner, then one quiet line per step (same look as Pulse) ---
@@ -290,7 +293,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.lib.utils import ImageReader
-from PIL import Image
+from PIL import Image, ImageOps
 import fitz  # PyMuPDF
 
 from PySide6.QtWidgets import (
@@ -784,6 +787,10 @@ ICON_PATHS = {
     "alignRight": '<path d="M21 6H3"/><path d="M21 12H9"/><path d="M21 18H7"/>',
     "center": '<path d="M12 2v20"/><path d="M8 10H4a2 2 0 0 1-2-2V6c0-1.1.9-2 2-2h4"/><path d="M16 10h4a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-4"/><path d="M8 20H7a2 2 0 0 1-2-2v-2c0-1.1.9-2 2-2h1"/><path d="M16 14h1a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-1"/>',
     "fit": '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+    "user": '<circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/>',
+    "shapeSquare": '<rect x="4" y="4" width="16" height="16" rx="1"/>',
+    "shapeRounded": '<rect x="4" y="4" width="16" height="16" rx="5"/>',
+    "shapeCircle": '<circle cx="12" cy="12" r="8"/>',
     "trash": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
 }
 
@@ -866,8 +873,8 @@ QToolButton:disabled { background: transparent; }
 QToolButton#square { background: @field; border: 1px solid rgba(255,255,255,22); border-radius: 18px; }
 QToolButton#square:hover { background: #2E2E34; border-color: rgba(255,255,255,40); }
 QFrame#segment { background: @field; border: 1px solid rgba(255,255,255,18); border-radius: 5px; }
-QFrame#segment QToolButton { border-radius: 3px; }
-QFrame#segment QToolButton:checked { background: @accent; }
+QFrame#segment QToolButton { border-radius: 3px; color: @text2; font-size: 11px; padding: 0 8px; }
+QFrame#segment QToolButton:checked { background: @accent; color: #FFFFFF; }
 
 QLabel#navTitle { font-size: 12px; font-weight: 600; }
 QLabel#navCount { font-size: 11px; color: @text3; }
@@ -1027,7 +1034,8 @@ SHEET_EXTS = (".xlsx", ".xlsm", ".xls", ".csv")
 FONT_EXTS = (".ttf", ".otf")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
 
-KIND_LABELS = {"name": "Name", "email": "Email", "phone": "Phone", "date": "Date", "number": "Number", "text": "Text"}
+KIND_LABELS = {"name": "Name", "email": "Email", "phone": "Phone", "date": "Date", "number": "Number", "text": "Text",
+               "image": "Picture"}
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _NUMBER_RE = re.compile(r"^[-+]?\d+(?:[.,]\d+)?%?$")
@@ -1110,34 +1118,166 @@ def is_excel(path):
     return os.path.splitext(path)[1].lower() in (".xlsx", ".xlsm", ".xls")
 
 
+_X_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_X_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_X_PKG = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_X_RD = "{http://schemas.microsoft.com/office/spreadsheetml/2017/richdata}"
+_CELL_REF = re.compile(r"([A-Z]+)(\d+)")
+
+
+def _zip_rels(z, part):
+    """A package part's relationships: {id: path of the target inside the zip}."""
+    folder, name = posixpath.split(part)
+    rels = posixpath.join(folder, "_rels", name + ".rels")
+    if rels not in z.namelist():
+        return {}
+    out = {}
+    for rel in ET.fromstring(z.read(rels)).findall(_X_PKG + "Relationship"):
+        target = rel.get("Target", "")
+        if rel.get("TargetMode") == "External":
+            continue
+        out[rel.get("Id")] = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(folder, target))
+    return out
+
+
+def read_cell_pictures(path):
+    """Pictures placed inside cells (Excel's "Place in Cell"), which pandas and openpyxl can't see.
+    Returns {sheet name: {(data row, column index): picture file inside the workbook}}, where data
+    row 0 is the row under the header. Each cell points through Excel's rich-value tables:
+    cell vm -> value metadata -> rich value -> image relationship -> xl/media/..."""
+    if os.path.splitext(path)[1].lower() not in (".xlsx", ".xlsm"):
+        return {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            parts = ("xl/workbook.xml", "xl/metadata.xml", "xl/richData/rdrichvalue.xml",
+                     "xl/richData/rdrichvaluestructure.xml", "xl/richData/richValueRel.xml")
+            if not all(part in names for part in parts):
+                return {}
+            # Rich value structures: where each keeps its picture number
+            image_key = []
+            for st in ET.fromstring(z.read("xl/richData/rdrichvaluestructure.xml")).findall(_X_RD + "s"):
+                keys = [k.get("n") for k in st.findall(_X_RD + "k")]
+                image_key.append(keys.index("_rvRel:LocalImageIdentifier") if "_rvRel:LocalImageIdentifier" in keys else None)
+            rel_ids = [rel.get(_X_REL + "id") for rel in ET.fromstring(z.read("xl/richData/richValueRel.xml"))]
+            rel_paths = _zip_rels(z, "xl/richData/richValueRel.xml")
+            rich = []  # rich value number -> picture file, or None for other kinds of rich value
+            for rv in ET.fromstring(z.read("xl/richData/rdrichvalue.xml")).findall(_X_RD + "rv"):
+                s_idx = int(rv.get("s", "0"))
+                values = [v.text for v in rv.findall(_X_RD + "v")]
+                pos = image_key[s_idx] if s_idx < len(image_key) else None
+                picture = None
+                if pos is not None and pos < len(values):
+                    n = int(values[pos])
+                    picture = rel_paths.get(rel_ids[n]) if n < len(rel_ids) else None
+                rich.append(picture)
+            # Cell value metadata (vm="1" is the first entry) -> rich value number
+            meta = ET.fromstring(z.read("xl/metadata.xml"))
+            types = [t.get("name") for t in meta.iter(_X_MAIN + "metadataType")]
+            future = {}
+            for fm in meta.findall(_X_MAIN + "futureMetadata"):
+                future[fm.get("name")] = [(rvb.get("i") if rvb is not None else None)
+                                          for rvb in (bk.find(".//" + _X_RD + "rvb") for bk in fm.findall(_X_MAIN + "bk"))]
+            vm_rich = []
+            for bk in meta.iter(_X_MAIN + "valueMetadata"):
+                for entry in bk.findall(_X_MAIN + "bk"):
+                    rc = entry.find(_X_MAIN + "rc")
+                    found = None
+                    if rc is not None:
+                        t, v = int(rc.get("t", "0")), int(rc.get("v", "0"))
+                        kind = types[t - 1] if 0 < t <= len(types) else None
+                        refs = future.get(kind, [])
+                        if kind == "XLRICHVALUE" and v < len(refs) and refs[v] is not None:
+                            found = int(refs[v])
+                    vm_rich.append(found)
+            # Which cells use them, sheet by sheet
+            wb_rels = _zip_rels(z, "xl/workbook.xml")
+            result = {}
+            for sheet in ET.fromstring(z.read("xl/workbook.xml")).iter(_X_MAIN + "sheet"):
+                part = wb_rels.get(sheet.get(_X_REL + "id"))
+                if not part or part not in names:
+                    continue
+                first_row, cells = None, {}
+                for _event, el in ET.iterparse(io.BytesIO(z.read(part))):
+                    if el.tag != _X_MAIN + "c":
+                        continue
+                    m = _CELL_REF.match(el.get("r") or "")
+                    if m:
+                        col = 0
+                        for ch in m.group(1):
+                            col = col * 26 + ord(ch) - 64
+                        row = int(m.group(2))
+                        first_row = row if first_row is None else min(first_row, row)
+                        vm = el.get("vm")
+                        if vm and vm.isdigit() and 0 < int(vm) <= len(vm_rich):
+                            n = vm_rich[int(vm) - 1]
+                            if n is not None and n < len(rich) and rich[n]:
+                                cells[(row, col - 1)] = rich[n]
+                    el.clear()
+                if cells:
+                    result[sheet.get("name")] = {(row - first_row - 1, col): pic
+                                                 for (row, col), pic in cells.items() if row > first_row}
+            return result
+    except Exception:
+        return {}
+
+
+def read_picture(path, picture):
+    with zipfile.ZipFile(path) as z:
+        return z.read(picture)
+
+
+def _blank_picture_cells(rows, pictures):
+    for (r, c) in pictures:
+        if r < len(rows) and c < len(rows[r]):
+            rows[r][c] = ""
+
+
 def read_sheet(path, sheet=None):
-    """Read one sheet (the named one, else the first): (headers, rows) as display text."""
+    """Read one sheet (the named one, else the first): (headers, rows as display text, pictures)."""
     if not is_excel(path):
-        return _frame_to_table(_read_csv(path))
-    if sheet:
-        try:
-            return _frame_to_table(pd.read_excel(path, sheet_name=sheet))
-        except ValueError:  # that sheet is gone: fall back to the first one
-            pass
-    return _frame_to_table(pd.read_excel(path))
+        headers, rows = _frame_to_table(_read_csv(path))
+        return headers, rows, {}
+    with pd.ExcelFile(path) as book:
+        if sheet not in book.sheet_names:  # gone or not given: the first sheet
+            sheet = book.sheet_names[0]
+        headers, rows = _frame_to_table(book.parse(sheet))
+    pictures = read_cell_pictures(path).get(sheet, {})
+    _blank_picture_cells(rows, pictures)
+    return headers, rows, pictures
 
 
 def read_workbook(path):
-    """Every sheet, in workbook order: {sheet name: (headers, rows)}. A CSV is one sheet."""
+    """Every sheet, in workbook order: ({sheet name: (headers, rows)}, {sheet name: pictures}).
+    A CSV is one sheet."""
     if not is_excel(path):
-        return {"CSV": _frame_to_table(_read_csv(path))}
-    return {str(name): _frame_to_table(df) for name, df in pd.read_excel(path, sheet_name=None).items()}
+        return {"CSV": _frame_to_table(_read_csv(path))}, {}
+    book = {str(name): _frame_to_table(df) for name, df in pd.read_excel(path, sheet_name=None).items()}
+    pictures = read_cell_pictures(path)
+    for name, pics in pictures.items():
+        if name in book:
+            _blank_picture_cells(book[name][1], pics)
+    return book, pictures
 
 
 def _looks_like_person(value):
     return 1 <= len(value.split()) <= 6 and 2 <= len(value) <= 60 and bool(_PERSON_RE.match(value))
 
 
-def profile_columns(headers, rows):
-    """Describe each column (kind, sample, how name-like it is), like Pulse does for phone numbers."""
+def profile_columns(headers, rows, pictures=None):
+    """Describe each column (kind, sample, how name-like it is), like Pulse does for phone numbers.
+    Columns holding pictures placed in cells are of kind "image"."""
     columns = []
+    picture_counts = {}
+    for (_r, c) in (pictures or {}):
+        picture_counts[c] = picture_counts.get(c, 0) + 1
     for i, header in enumerate(headers):
         values = [r[i] for r in rows if i < len(r) and r[i]]
+        pics = picture_counts.get(i, 0)
+        if pics and pics >= len(values):
+            columns.append({"index": i, "letter": column_letter(i), "header": header, "kind": "image",
+                            "filled": pics + len(values), "sample": f"{pics} picture{'s' if pics != 1 else ''}", "score": 0.0})
+            continue
         if not values:
             continue
         sample = values[:500]
@@ -1189,18 +1329,22 @@ def detect_name_column(columns):
     return best
 
 
+ROW_INDEX = ("row",)  # record key (not a string, so never a header) holding the spreadsheet row number
+
+
 def build_records(headers, rows, key_column):
     """One dict per certificate. Like before, the list ends at the first blank cell of the key column."""
     index = {h: i for i, h in enumerate(headers)}
     key = index.get(key_column)
     records = []
-    for row in rows:
+    for row_number, row in enumerate(rows):
         record = {h: (row[i] if i < len(row) else "") for h, i in index.items()}
         if key is not None:
             if not record[key_column]:
                 break
         elif not any(record.values()):
             continue
+        record[ROW_INDEX] = row_number
         records.append(record)
     return records
 
@@ -1228,7 +1372,10 @@ def list_bundled_fonts():
 # ============================================================================
 
 TEXT_ALIGNS = ("left", "center", "right")
-LAYER_KEYS = ("column", "size", "color", "bold", "italic", "underline", "align", "font", "x", "y", "w", "title_case")
+LAYER_KEYS = ("kind", "column", "size", "color", "bold", "italic", "underline", "align", "font", "x", "y", "w", "h",
+              "title_case", "shape", "fit")
+PHOTO_SHAPES = ("square", "rounded", "circle")
+PHOTO_FITS = ("cover", "contain")
 # Each field is a text box: "x" is the box's centre (None = the page centre), "w" its width and "y" the
 # baseline, all in PDF points. Alignment places the text inside the box.
 DEFAULT_BOX_FRACTION = 0.7
@@ -1251,10 +1398,44 @@ def new_layer(column, kind="text", like=None):
     return layer
 
 
+def new_photo_layer(column):
+    """A photo field: a box showing each row's picture. "x"/"y" are the box centre (x None = page
+    centre), "w"/"h" its size, all in PDF points."""
+    return {"kind": "photo", "column": column, "x": None, "y": None, "w": None, "h": None,
+            "shape": "rounded", "fit": "cover"}
+
+
+def is_photo(layer):
+    return (layer or {}).get("kind") == "photo"
+
+
+def ensure_photo_box(layer, page_width, page_height):
+    if not page_width or not page_height:
+        return False
+    if not layer.get("w") or not layer.get("h"):
+        layer["h"] = round(page_height * 0.24, 1)
+        layer["w"] = round(layer["h"] * (1.0 if layer.get("shape") == "circle" else 0.8), 1)
+    if layer.get("y") is None:
+        layer["y"] = round(page_height * 0.5, 1)
+    return True
+
+
 def sanitize_layer(data):
     """A layer from saved session data, or None if it's unusable."""
     if not isinstance(data, dict) or not data.get("column"):
         return None
+    if data.get("kind") == "photo":
+        layer = new_photo_layer(str(data["column"]))
+        if data.get("shape") in PHOTO_SHAPES:
+            layer["shape"] = data["shape"]
+        if data.get("fit") in PHOTO_FITS:
+            layer["fit"] = data["fit"]
+        try:
+            for key in ("x", "y", "w", "h"):
+                layer[key] = None if data.get(key) is None else float(data[key])
+        except (TypeError, ValueError):
+            pass
+        return layer
     layer = new_layer(str(data["column"]))
     try:
         layer["size"] = int(max(4, min(400, round(float(data.get("size", 30))))))
@@ -1427,6 +1608,69 @@ def draw_text_layer(can, layer, text, font_name, page_width, family=None):
     can.restoreState()
 
 
+def prepare_photo(data, box_w, box_h, fit, dpi=300):
+    """A row's picture ready for its box: turned upright (phone photos), cropped to fill the box
+    or scaled to fit inside it, and no bigger than `dpi` needs. Returns (encoded bytes, width, height)."""
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+    img = img.convert("RGBA" if has_alpha else "RGB")
+    target_w = max(1, round(box_w / 72.0 * dpi))
+    target_h = max(1, round(box_h / 72.0 * dpi))
+    if fit == "cover":
+        aspect = target_w / float(target_h)
+        if img.width / float(img.height) > aspect:   # too wide: trim the sides
+            new_w = max(1, round(img.height * aspect))
+            left = (img.width - new_w) // 2
+            img = img.crop((left, 0, left + new_w, img.height))
+        else:                                         # too tall: trim top and bottom
+            new_h = max(1, round(img.width / aspect))
+            top = (img.height - new_h) // 2
+            img = img.crop((0, top, img.width, top + new_h))
+        if img.width > target_w:
+            img = img.resize((target_w, target_h), Image.LANCZOS)
+    else:
+        img.thumbnail((target_w, target_h), Image.LANCZOS)
+    out = io.BytesIO()
+    if has_alpha:
+        img.save(out, format="PNG")
+    else:
+        img.save(out, format="JPEG", quality=90)
+    return out.getvalue(), img.width, img.height
+
+
+def photo_draw_rect(layer, img_w, img_h, left, bottom):
+    """Where the prepared picture goes inside the box (PDF points): the whole box for "cover",
+    centred and scaled to fit for "contain"."""
+    w, h = float(layer["w"]), float(layer["h"])
+    if layer.get("fit") == "cover" or not img_w or not img_h:
+        return left, bottom, w, h
+    scale = min(w / img_w, h / img_h)
+    dw, dh = img_w * scale, img_h * scale
+    return left + (w - dw) / 2.0, bottom + (h - dh) / 2.0, dw, dh
+
+
+def draw_photo_layer(can, layer, data, page_width, page_height):
+    """Draw a row's picture in its photo field, clipped to the field's shape."""
+    ensure_photo_box(layer, page_width, page_height)
+    w, h = float(layer["w"]), float(layer["h"])
+    centre_x = page_width / 2.0 if layer.get("x") is None else float(layer["x"])
+    left, bottom = centre_x - w / 2.0, float(layer["y"]) - h / 2.0
+    encoded, img_w, img_h = prepare_photo(data, w, h, layer.get("fit", "cover"))
+    x, y, dw, dh = photo_draw_rect(layer, img_w, img_h, left, bottom)
+    can.saveState()
+    clip = can.beginPath()
+    shape = layer.get("shape", "rounded")
+    if shape == "circle":
+        clip.ellipse(left, bottom, w, h)
+    elif shape == "rounded":
+        clip.roundRect(left, bottom, w, h, min(w, h) * 0.12)
+    else:
+        clip.rect(left, bottom, w, h)
+    can.clipPath(clip, stroke=0, fill=0)
+    can.drawImage(ImageReader(io.BytesIO(encoded)), x, y, width=dw, height=dh, mask="auto")
+    can.restoreState()
+
+
 _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -1472,7 +1716,7 @@ def load_signature_pixmap(path):
 class CertificateGeneratorThread(QThread):
     progress_updated = Signal(int)
     status_updated = Signal(str)
-    completed = Signal(str, int)
+    completed = Signal(str, int, object)   # folder, how many, rows that had no picture
     error_occurred = Signal(str)
 
     def __init__(self, names_file_path, template_pdf_path, output_folder_path, layers,
@@ -1497,17 +1741,19 @@ class CertificateGeneratorThread(QThread):
             if not self.layers:
                 raise ValueError("Add at least one column to the certificate")
 
-            headers, rows = read_sheet(self.names_file_path, self.sheet_name)
+            headers, rows, pictures = read_sheet(self.names_file_path, self.sheet_name)
             for layer in self.layers:
                 if layer["column"] not in headers:
                     raise KeyError(f"Column '{layer['column']}' isn't in the spreadsheet any more")
-            key = self.file_name_column if self.file_name_column in headers else self.layers[0]["column"]
+            text_layers = [layer for layer in self.layers if not is_photo(layer)]
+            fallback_key = text_layers[0]["column"] if text_layers else None
+            key = self.file_name_column if self.file_name_column in headers else fallback_key
             records = build_records(headers, rows, key)
             if not records:
                 raise ValueError(f"No rows found in column '{key}'")
 
             fonts = {}
-            for layer in self.layers:
+            for layer in text_layers:
                 path = layer.get("font")
                 if not path or not os.path.exists(path):
                     raise FileNotFoundError(f"There's no font file for '{layer['column']}'")
@@ -1532,8 +1778,10 @@ class CertificateGeneratorThread(QThread):
                 stamps.append((data, float(sig["x_pts"]), float(sig["y_pts"]),
                                max(1.0, float(sig["w_pts"])), max(1.0, float(sig["h_pts"]))))
 
-            key_layer = next((layer for layer in self.layers if layer["column"] == key), None)
+            key_layer = next((layer for layer in text_layers if layer["column"] == key), None)
             used, total = set(), len(records)
+            no_picture = []
+            picture_cache = {}
             for n, record in enumerate(records, 1):
                 page = PdfReader(io.BytesIO(template_bytes)).pages[0]
                 page_width = float(page.mediabox.width)
@@ -1546,7 +1794,20 @@ class CertificateGeneratorThread(QThread):
                     x = min(max(0.0, x), max(0.0, page_width - w))
                     y = min(max(0.0, y_top - h), max(0.0, page_height - h))
                     can.drawImage(ImageReader(io.BytesIO(data)), x, y, width=w, height=h, mask="auto")
+                label = layer_value(key_layer, record) if key_layer else record.get(key, "")
                 for layer in self.layers:
+                    if is_photo(layer):
+                        picture = pictures.get((record[ROW_INDEX], headers.index(layer["column"])))
+                        if not picture:
+                            no_picture.append(label or f"Row {record[ROW_INDEX] + 2}")
+                            continue
+                        if picture not in picture_cache:
+                            picture_cache[picture] = read_picture(self.names_file_path, picture)
+                        try:
+                            draw_photo_layer(can, layer, picture_cache[picture], page_width, page_height)
+                        except Exception:
+                            no_picture.append(label or f"Row {record[ROW_INDEX] + 2}")
+                        continue
                     text = layer_value(layer, record)
                     if text:
                         draw_text_layer(can, layer, text, fonts[layer["font"]], page_width, layer.get("qt_family"))
@@ -1556,7 +1817,6 @@ class CertificateGeneratorThread(QThread):
                 page.merge_page(PdfReader(packet).pages[0])
                 writer = PdfWriter()
                 writer.add_page(page)
-                label = layer_value(key_layer, record) if key_layer else record.get(key, "")
                 out_path = unique_pdf_path(self.output_folder_path, safe_file_stem(label, f"Certificate {n}"), used)
                 with open(out_path, "wb") as fh:
                     writer.write(fh)
@@ -1564,7 +1824,7 @@ class CertificateGeneratorThread(QThread):
                 self.progress_updated.emit(int(n * 100 / total))
                 self.status_updated.emit(f"Generated {n} of {total}: {label}")
 
-            self.completed.emit(self.output_folder_path, total)
+            self.completed.emit(self.output_folder_path, total, no_picture)
         except Exception as exc:
             self.error_occurred.emit(str(exc))
 
@@ -1743,6 +2003,11 @@ class LayerRow(ClickableFrame):
         col.addWidget(self.title)
         col.addWidget(self.sample)
         lay.addLayout(col, 1)
+        self.thumb = QLabel()
+        self.thumb.setFixedSize(28, 28)
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setVisible(False)
+        lay.addWidget(self.thumb, 0, Qt.AlignVCenter)
         self.dot = QLabel()
         self.dot.setFixedSize(10, 10)
         lay.addWidget(self.dot, 0, Qt.AlignVCenter)
@@ -1774,6 +2039,45 @@ class LayerRow(ClickableFrame):
         self.sample.setText(sample or "Empty in this row")
         self.dot.setStyleSheet(f"background: {colour}; border-radius: 5px; border: 1px solid rgba(255,255,255,70);")
         self.size_lbl.setText(f"{int(layer.get('size') or 0)} pt")
+        self.thumb.setVisible(False)
+        self.dot.setVisible(True)
+
+    def refresh_photo(self, column_letter_text, pixmap):
+        """A photo field: the row's picture as a small thumbnail instead of styled text."""
+        layer = self.layer
+        self.badge.setText(column_letter_text or "·")
+        set_prop(self.badge, "detected", False)
+        self.badge.setToolTip("")
+        self.title.setText(layer["column"])
+        self.sample.setStyleSheet(f"font-size: 13px; color: {C['text'] if pixmap else C['text3']};")
+        self.sample.setText("Photo" if pixmap else "No picture in this row")
+        self.size_lbl.setText({"square": "Square", "rounded": "Rounded", "circle": "Circle"}.get(layer.get("shape"), ""))
+        self.dot.setVisible(False)
+        self.thumb.setVisible(True)
+        dpr = ui_dpr()
+        side = int(28 * dpr)
+        canvas_pm = QPixmap(side, side)
+        canvas_pm.fill(Qt.transparent)
+        painter = QPainter(canvas_pm)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        clip = QPainterPath()
+        if layer.get("shape") == "circle":
+            clip.addEllipse(QRectF(0, 0, side, side))
+        else:
+            radius = side * (0.12 if layer.get("shape") == "rounded" else 0.04)
+            clip.addRoundedRect(QRectF(0, 0, side, side), radius, radius)
+        painter.setClipPath(clip)
+        if pixmap is not None and not pixmap.isNull():
+            scaled = pixmap.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            painter.drawPixmap((side - scaled.width()) // 2, (side - scaled.height()) // 2, scaled)
+        else:
+            painter.fillRect(QRectF(0, 0, side, side), QColor(255, 255, 255, 18))
+            icon = icon_pixmap("user", C["text3"], 16, 1.8)
+            painter.drawPixmap(QPointF((side - 16 * dpr) / 2.0, (side - 16 * dpr) / 2.0), icon)
+        painter.end()
+        canvas_pm.setDevicePixelRatio(dpr)
+        self.thumb.setPixmap(canvas_pm)
 
     def enterEvent(self, event):
         self.hovered.emit(True)
@@ -2025,8 +2329,8 @@ class StylePopover(QWidget):
         size_row.setSpacing(10)
         size_row.addWidget(self.size_slider, 1)
         size_row.addWidget(self.size_spin)
-        grid.addWidget(self._label("Size"), 0, 0)
-        grid.addLayout(size_row, 0, 1)
+        self._rows = []
+        self._grid_row(grid, 0, "Size", size_row, "text")
 
         # Style toggles, then alignment inside the text box
         style_row = QHBoxLayout()
@@ -2061,8 +2365,7 @@ class StylePopover(QWidget):
             seg_lay.addWidget(b)
             self.align_btns[align] = b
         style_row.addWidget(segment)
-        grid.addWidget(self._label("Style"), 1, 0)
-        grid.addLayout(style_row, 1, 1)
+        self._grid_row(grid, 1, "Style", style_row, "text")
 
         # Colour
         colour_row = QHBoxLayout()
@@ -2079,14 +2382,35 @@ class StylePopover(QWidget):
         self.custom_swatch.clicked.connect(self._pick_custom_color)
         colour_row.addWidget(self.custom_swatch)
         colour_row.addStretch(1)
-        grid.addWidget(self._label("Colour"), 2, 0)
-        grid.addLayout(colour_row, 2, 1)
+        self._grid_row(grid, 2, "Colour", colour_row, "text")
 
         # Font
         self.font_btn = PickerButton()
         self.font_btn.clicked.connect(lambda: self.app.show_font_menu(self.layer, self.font_btn))
-        grid.addWidget(self._label("Font"), 3, 0)
-        grid.addWidget(self.font_btn, 3, 1)
+        self._grid_row(grid, 3, "Font", self.font_btn, "text")
+
+        # Photo fields: the shape of the picture, how it sits in its box, and the box size
+        self.shape_btns = self._segment(
+            (("square", "shapeSquare", "", "Square corners"), ("rounded", "shapeRounded", "", "Rounded corners"),
+             ("circle", "shapeCircle", "", "Circle")), self._set_shape)
+        self._grid_row(grid, 4, "Shape", self.shape_btns["_frame"], "photo")
+        self.fit_btns = self._segment(
+            (("cover", None, "Fill", "Fill the box (trims the edges)"), ("contain", None, "Fit", "Show the whole picture")),
+            self._set_fit)
+        self._grid_row(grid, 5, "Picture", self.fit_btns["_frame"], "photo")
+        photo_size = QHBoxLayout()
+        photo_size.setSpacing(4)
+        self.pw_edit = self._number_field("", "Width of the photo (pt)")
+        self.ph_edit = self._number_field("", "Height of the photo (pt)")
+        for text, field in (("W", self.pw_edit), ("H", self.ph_edit)):
+            field.editingFinished.connect(self._on_box_typed)
+            lbl = QLabel(text)
+            lbl.setObjectName("popLabel")
+            photo_size.addWidget(lbl)
+            photo_size.addWidget(field)
+            photo_size.addSpacing(3)
+        photo_size.addStretch(1)
+        self._grid_row(grid, 6, "Size", photo_size, "photo")
 
         # The text box: centre X, baseline Y and width, for exact numbers (dragging works too)
         box_row = QHBoxLayout()
@@ -2101,6 +2425,8 @@ class StylePopover(QWidget):
             box_row.addWidget(lbl)
             box_row.addWidget(field)
             box_row.addSpacing(3)
+            if text == "W":
+                self.w_label = lbl
         center = QToolButton()
         center.setIcon(make_icon("center", C["text2"], 14))
         center.setFixedSize(24, 24)
@@ -2108,8 +2434,7 @@ class StylePopover(QWidget):
         center.clicked.connect(lambda: self.app.center_layer(self.layer))
         box_row.addWidget(center)
         box_row.addStretch(1)
-        grid.addWidget(self._label("Box"), 4, 0)
-        grid.addLayout(box_row, 4, 1)
+        self._grid_row(grid, 7, "Box", box_row, "both")
         outer.addLayout(grid)
 
         outer.addWidget(self._line())
@@ -2125,6 +2450,50 @@ class StylePopover(QWidget):
         outer.addLayout(foot)
 
     # -- building blocks
+    def _grid_row(self, grid, row, label, content, group):
+        """A labelled row that can be hidden as a whole: text fields and photo fields show different rows."""
+        lbl = self._label(label)
+        holder = QWidget()
+        if isinstance(content, QWidget):
+            lay = QHBoxLayout(holder)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.addWidget(content)
+            if isinstance(content, QFrame) and content.objectName() == "segment":
+                lay.addStretch(1)
+        else:
+            content.setContentsMargins(0, 0, 0, 0)
+            holder.setLayout(content)
+        grid.addWidget(lbl, row, 0)
+        grid.addWidget(holder, row, 1)
+        self._rows.append((group, lbl, holder))
+
+    def _segment(self, options, on_pick):
+        """Segmented buttons: (value, icon or None, text, tooltip) each. Returns {value: button, "_frame": frame}."""
+        frame = QFrame()
+        frame.setObjectName("segment")
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(1)
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        buttons = {"_frame": frame}
+        for value, icon, text, tip in options:
+            b = QToolButton()
+            b.setCheckable(True)
+            if icon:
+                b.setIcon(make_icon(icon, C["text2"], 14, on_color="#FFFFFF", stroke=2))
+                b.setFixedSize(30, 22)
+            else:
+                b.setText(text)
+                b.setFixedHeight(22)
+                b.setMinimumWidth(44)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, v=value: on_pick(v))
+            group.addButton(b)
+            lay.addWidget(b)
+            buttons[value] = b
+        return buttons
+
     def _label(self, text):
         lbl = QLabel(text)
         lbl.setObjectName("popLabel")
@@ -2155,14 +2524,23 @@ class StylePopover(QWidget):
     # -- showing a layer
     def load(self, layer):
         self.layer = layer
-        ensure_layer_box(layer, self.app.canvas.page_w)
+        photo = is_photo(layer)
+        if photo:
+            ensure_photo_box(layer, self.app.canvas.page_w, self.app.canvas.page_h)
+        else:
+            ensure_layer_box(layer, self.app.canvas.page_w)
+        for group, lbl, holder in self._rows:
+            visible = group == "both" or (group == "photo") == photo
+            lbl.setVisible(visible)
+            holder.setVisible(visible)
+        self.w_label.setVisible(not photo)
+        self.w_edit.setVisible(not photo)
         self._loading = True
         try:
             info = self.app.column_info(layer["column"]) or {}
             self.badge.setText(info.get("letter", "·"))
             self.title.setText(layer["column"])
-            value = self.app.layer_text(layer, self.app.current_record())
-            self.subtitle.setText(value or "Empty in this row")
+            self.subtitle.setText(self.app.layer_summary(layer, self.app.current_record()))
             kind = info.get("kind", "text")
             self.kind.setText(KIND_LABELS.get(kind, "Text").upper())
             set_prop(self.kind, "kind", kind)
@@ -2174,6 +2552,8 @@ class StylePopover(QWidget):
             self.underline_btn.setChecked(bool(layer.get("underline")))
             self.case_btn.setChecked(bool(layer.get("title_case")))
             self.align_btns.get(layer.get("align", "center"), self.align_btns["center"]).setChecked(True)
+            self.shape_btns.get(layer.get("shape"), self.shape_btns["rounded"]).setChecked(True)
+            self.fit_btns.get(layer.get("fit"), self.fit_btns["cover"]).setChecked(True)
             self._sync_colour()
             self.sync_font()
             self.sync_position()
@@ -2199,13 +2579,15 @@ class StylePopover(QWidget):
     def sync_position(self):
         if self.layer is None:
             return
-        x, w = self.layer.get("x"), self.layer.get("w")
-        if not self.x_edit.hasFocus():
-            self.x_edit.setText("" if x is None else f"{float(x):g}")
-        if not self.y_edit.hasFocus():
-            self.y_edit.setText(f"{float(self.layer.get('y') or 0):g}")
-        if not self.w_edit.hasFocus():
-            self.w_edit.setText("" if not w else f"{float(w):g}")
+        x, w, h = self.layer.get("x"), self.layer.get("w"), self.layer.get("h")
+        fields = [(self.x_edit, "" if x is None else f"{float(x):g}"),
+                  (self.y_edit, f"{float(self.layer.get('y') or 0):g}"),
+                  (self.w_edit, "" if not w else f"{float(w):g}"),
+                  (self.pw_edit, "" if not w else f"{float(w):g}"),
+                  (self.ph_edit, "" if not h else f"{float(h):g}")]
+        for field, text in fields:
+            if not field.hasFocus():
+                field.setText(text)
 
     # -- edits
     def _set(self, key, value):
@@ -2284,19 +2666,38 @@ class StylePopover(QWidget):
             except ValueError:
                 return "bad"
 
-        x, y, w = number(self.x_edit), number(self.y_edit), number(self.w_edit)
+        photo = is_photo(self.layer)
+        x, y = number(self.x_edit), number(self.y_edit)
+        w = number(self.pw_edit if photo else self.w_edit)
+        h = number(self.ph_edit) if photo else "bad"
         new = {"x": self.layer.get("x") if x == "bad" else x,
                "y": self.layer.get("y") if y in ("bad", None) else y,
-               "w": self.layer.get("w") if w in ("bad", None) else max(10.0, w)}
-        if any(new[k] != self.layer.get(k) for k in new):
+               "w": self.layer.get("w") if w in ("bad", None) else max(10.0, w),
+               "h": self.layer.get("h") if h in ("bad", None) else max(10.0, h)}
+        changed = {k: v for k, v in new.items() if v != self.layer.get(k)}
+        if changed:
             self.app.checkpoint()
-        if x != "bad":
-            self.layer["x"] = x
-        if y not in ("bad", None):
-            self.layer["y"] = y
-        if w not in ("bad", None):
-            self.layer["w"] = max(10.0, w)
+            self.layer.update(changed)
         self.app.on_layer_style_changed(self.layer)
+
+    def _set_shape(self, shape):
+        layer = self.layer
+        if self._loading or layer is None or layer.get("shape") == shape:
+            return
+        self.app.checkpoint()
+        layer["shape"] = shape
+        if shape == "circle" and layer.get("w"):
+            layer["h"] = layer["w"]  # a circle needs a square box
+        self.app.on_layer_style_changed(layer)
+        self.sync_position()
+
+    def _set_fit(self, fit):
+        layer = self.layer
+        if self._loading or layer is None or layer.get("fit") == fit:
+            return
+        self.app.checkpoint()
+        layer["fit"] = fit
+        self.app.on_layer_style_changed(layer)
 
     # -- geometry and painting
     def body_rect(self):
@@ -2471,6 +2872,8 @@ class PreviewCanvas(QWidget):
         r = self.page_rect()
         z = self.zoom
         for layer in self.app.layers:
+            if is_photo(layer):
+                continue
             ensure_layer_box(layer, self.page_w)
             text = self.app.layer_text(layer, record)
             placeholder = not text
@@ -2501,6 +2904,59 @@ class PreviewCanvas(QWidget):
                           "overflow": width > box_w * z + 0.5})
         return items
 
+    def photo_items(self):
+        items = []
+        if not self.has_page():
+            return items
+        record = self.app.current_record()
+        z = self.zoom
+        for layer in self.app.layers:
+            if not is_photo(layer) or not ensure_photo_box(layer, self.page_w, self.page_h):
+                continue
+            w, h = float(layer["w"]), float(layer["h"])
+            centre_x = self.page_w / 2.0 if layer.get("x") is None else float(layer["x"])
+            top_left = self.to_canvas(centre_x - w / 2.0, float(layer["y"]) + h / 2.0)
+            items.append({"layer": layer, "rect": QRectF(top_left.x(), top_left.y(), w * z, h * z),
+                          "pixmap": self.app.photo_for(layer, record)})
+        return items
+
+    def _draw_photo(self, p, it):
+        """A row's picture in its field: clipped to the field's shape, filling or fitting the box
+        the same way the PDF does. A placeholder when the row has no picture."""
+        layer, rect, pm = it["layer"], it["rect"], it["pixmap"]
+        clip = QPainterPath()
+        shape = layer.get("shape", "rounded")
+        if shape == "circle":
+            clip.addEllipse(rect)
+        elif shape == "rounded":
+            radius = min(rect.width(), rect.height()) * 0.12
+            clip.addRoundedRect(rect, radius, radius)
+        else:
+            clip.addRect(rect)
+        p.save()
+        p.setClipPath(clip, Qt.IntersectClip)
+        if pm is not None and not pm.isNull():
+            src = QRectF(pm.rect())
+            if layer.get("fit") == "cover":
+                aspect = rect.width() / max(rect.height(), 1e-6)
+                if src.width() / src.height() > aspect:
+                    new_w = src.height() * aspect
+                    src = QRectF(src.left() + (src.width() - new_w) / 2.0, src.top(), new_w, src.height())
+                else:
+                    new_h = src.width() / aspect
+                    src = QRectF(src.left(), src.top() + (src.height() - new_h) / 2.0, src.width(), new_h)
+                p.drawPixmap(rect, pm, src)
+            else:
+                scale = min(rect.width() / src.width(), rect.height() / src.height())
+                dw, dh = src.width() * scale, src.height() * scale
+                p.drawPixmap(QRectF(rect.center().x() - dw / 2.0, rect.center().y() - dh / 2.0, dw, dh), pm, src)
+        else:
+            p.fillRect(rect, QColor(0, 0, 0, 22))
+            size = max(8, int(min(rect.width(), rect.height()) * 0.45))
+            p.drawPixmap(QPointF(rect.center().x() - size / 2.0, rect.center().y() - size / 2.0),
+                         icon_pixmap("user", "#8A8A93", size, 1.5))
+        p.restore()
+
     def sig_items(self):
         items = []
         if not self.has_page():
@@ -2527,6 +2983,7 @@ class PreviewCanvas(QWidget):
         p.drawPixmap(r, self.page_pixmap, QRectF(self.page_pixmap.rect()))
 
         sigs = self.sig_items()
+        photos = self.photo_items()
         texts = self.text_items()
         p.save()
         p.setClipRect(r)
@@ -2534,6 +2991,8 @@ class PreviewCanvas(QWidget):
             pm = it["sig"].get("pixmap")
             if pm is not None and not pm.isNull():
                 p.drawPixmap(it["rect"], pm, QRectF(pm.rect()))
+        for it in photos:
+            self._draw_photo(p, it)
         for it in texts:
             colour = QColor(it["layer"].get("color") or "#000000")
             if it["placeholder"]:
@@ -2565,6 +3024,17 @@ class PreviewCanvas(QWidget):
                 for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
                     self._draw_handle(p, QRectF(corner.x() - 4, corner.y() - 4, 8, 8))
             elif hover is not None and hover[1] is sig:
+                self._draw_dashed(p, rect, line)
+        for it in photos:
+            layer, rect = it["layer"], it["rect"]
+            if self.selected is not None and self.selected[1] is layer:
+                p.setPen(QPen(line, 1.5))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(rect)
+                self._draw_tag(p, rect, layer["column"], r)
+                for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+                    self._draw_handle(p, QRectF(corner.x() - 4, corner.y() - 4, 8, 8))
+            elif hover is not None and hover[1] is layer:
                 self._draw_dashed(p, rect, line)
         for it in texts:
             layer = it["layer"]
@@ -2623,6 +3093,9 @@ class PreviewCanvas(QWidget):
         for it in reversed(texts):
             if it["box"].adjusted(-5, -3, 5, 3).contains(pos):
                 return "text", it["layer"], it
+        for it in reversed(self.photo_items()):
+            if it["rect"].contains(pos):
+                return "photo", it["layer"], it
         for it in reversed(self.sig_items()):
             if it["rect"].contains(pos):
                 return "sig", it["sig"], it
@@ -2643,7 +3116,10 @@ class PreviewCanvas(QWidget):
                 if abs(pos.x() - f.right()) <= self.HANDLE:
                     return "box-r", f
             return None
-        it = next((i for i in self.sig_items() if i["sig"] is obj), None)
+        if kind == "photo":
+            it = next((i for i in self.photo_items() if i["layer"] is obj), None)
+        else:
+            it = next((i for i in self.sig_items() if i["sig"] is obj), None)
         if it is None:
             return None
         r = it["rect"]
@@ -2684,6 +3160,9 @@ class PreviewCanvas(QWidget):
             obj = self.selected[1]
             if name.startswith("box"):
                 self._drag = {"mode": "box", "layer": obj, "edge": name, "start": QRectF(rect), "moved": False}
+            elif self.selected[0] == "photo":
+                self._drag = {"mode": "photo-resize", "layer": obj, "corner": name, "start": QRectF(rect),
+                              "aspect": rect.height() / max(rect.width(), 1.0), "moved": False}
             else:
                 self._drag = {"mode": "resize", "sig": obj, "corner": name, "start": QRectF(rect),
                               "aspect": rect.height() / max(rect.width(), 1.0), "moved": False}
@@ -2696,6 +3175,8 @@ class PreviewCanvas(QWidget):
                 centre = self.to_canvas(self.page_w / 2.0 if obj.get("x") is None else float(obj["x"]), float(obj["y"]))
                 self._drag = {"mode": "text", "layer": obj, "offset": centre - pos, "moved": False,
                               "mid": it["baseline"] - it["box"].center().y()}
+            elif kind == "photo":
+                self._drag = {"mode": "photo", "layer": obj, "offset": it["rect"].center() - pos, "moved": False}
             else:
                 self._drag = {"mode": "sig", "sig": obj, "offset": it["rect"].topLeft() - pos, "moved": False}
             self.setCursor(Qt.SizeAllCursor)
@@ -2719,6 +3200,10 @@ class PreviewCanvas(QWidget):
                 self._resize_box(d, pos, bool(mods & Qt.AltModifier))
             elif d["mode"] == "sig":
                 self._move_sig(d, pos, bool(mods & Qt.AltModifier))
+            elif d["mode"] == "photo":
+                self._move_photo(d, pos, bool(mods & Qt.AltModifier))
+            elif d["mode"] == "photo-resize":
+                self._resize_photo(d, pos, bool(mods & Qt.ShiftModifier))
             else:
                 self._resize_sig(d, pos, bool(mods & Qt.ShiftModifier))
             self.update()
@@ -2759,7 +3244,7 @@ class PreviewCanvas(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         hit = self._hit(event.position()) if self.has_page() else None
-        if hit and hit[0] == "text":
+        if hit and hit[0] in ("text", "photo"):
             self.styleRequested.emit(hit[1])
 
     def leaveEvent(self, event):
@@ -2784,7 +3269,7 @@ class PreviewCanvas(QWidget):
             dy = {Qt.Key_Up: step, Qt.Key_Down: -step}.get(key, 0.0)
             kind, obj = self.selected
             self.app.checkpoint(("nudge", id(obj)))
-            if kind == "text":
+            if kind in ("text", "photo"):
                 if dx:
                     base = self.page_w / 2.0 if obj.get("x") is None else float(obj["x"])
                     obj["x"] = round(min(max(base + dx, 0.0), self.page_w), 1)
@@ -2805,7 +3290,7 @@ class PreviewCanvas(QWidget):
         if key == Qt.Key_PageDown:
             self.app.on_next_preview()
             return
-        if key in (Qt.Key_Return, Qt.Key_Enter) and self.selected and self.selected[0] == "text":
+        if key in (Qt.Key_Return, Qt.Key_Enter) and self.selected and self.selected[0] in ("text", "photo"):
             self.styleRequested.emit(self.selected[1])
             return
         super().keyPressEvent(event)
@@ -2859,8 +3344,9 @@ class PreviewCanvas(QWidget):
         sig["x_pts"] = min(max(x_pt, 0.0), max(0.0, self.page_w - float(sig["w_pts"])))
         sig["y_pts"] = min(max(y_pt, float(sig["h_pts"])), self.page_h)
 
-    def _resize_sig(self, d, pos, free_aspect):
-        sig, start, corner = d["sig"], d["start"], d["corner"]
+    def _corner_rect(self, d, pos, free_aspect):
+        """The new rectangle while dragging a corner; the opposite corner stays put."""
+        start, corner = d["start"], d["corner"]
         sx = 1 if corner in ("tr", "br") else -1
         sy = 1 if corner in ("bl", "br") else -1
         fixed = {"br": start.topLeft(), "bl": start.topRight(), "tr": start.bottomLeft(), "tl": start.bottomRight()}[corner]
@@ -2872,12 +3358,34 @@ class PreviewCanvas(QWidget):
                 h = w * aspect
             else:
                 w = h / aspect
-        left = fixed.x() if sx > 0 else fixed.x() - w
-        top = fixed.y() if sy > 0 else fixed.y() - h
-        x_pt, y_pt = self.to_pdf(QPointF(left, top))
+        return QRectF(fixed.x() if sx > 0 else fixed.x() - w, fixed.y() if sy > 0 else fixed.y() - h, w, h)
+
+    def _resize_sig(self, d, pos, free_aspect):
+        sig = d["sig"]
+        rect = self._corner_rect(d, pos, free_aspect)
+        x_pt, y_pt = self.to_pdf(rect.topLeft())
         sig["x_pts"], sig["y_pts"] = x_pt, y_pt
-        sig["w_pts"], sig["h_pts"] = w / self.zoom, h / self.zoom
+        sig["w_pts"], sig["h_pts"] = rect.width() / self.zoom, rect.height() / self.zoom
         sig["scale"] = sig["w_pts"] / max(self.page_w, 1.0)
+
+    def _move_photo(self, d, pos, free):
+        layer = d["layer"]
+        r = self.page_rect()
+        centre = pos + d["offset"]
+        self._guide_v = not free and abs(centre.x() - r.center().x()) <= self.SNAP_PX
+        self._guide_h = not free and abs(centre.y() - r.center().y()) <= self.SNAP_PX
+        if self._guide_h:
+            centre.setY(r.center().y())
+        x_pt, y_pt = self.to_pdf(centre)
+        layer["x"] = None if self._guide_v else round(min(max(x_pt, 0.0), self.page_w), 1)
+        layer["y"] = round(min(max(y_pt, 0.0), self.page_h), 1)
+
+    def _resize_photo(self, d, pos, free_aspect):
+        layer = d["layer"]
+        rect = self._corner_rect(d, pos, free_aspect and layer.get("shape") != "circle")
+        x_pt, y_pt = self.to_pdf(rect.center())
+        layer["x"], layer["y"] = round(x_pt, 1), round(y_pt, 1)
+        layer["w"], layer["h"] = round(rect.width() / self.zoom, 1), round(rect.height() / self.zoom, 1)
 
 
 # ============================================================================
@@ -2899,7 +3407,9 @@ class CertificateGeneratorApp(QMainWindow):
         self.signatures = []            # dicts: path, pixmap, x_pts, y_pts (top edge), w_pts, h_pts, scale
         self.sheet_name = None          # chosen sheet of an Excel workbook
         self.sheet_names = []
-        self._book_cache = None         # (path, modified time, every sheet) so switching sheets is instant
+        self._book_cache = None         # (path, modified time, every sheet, pictures) so switching sheets is instant
+        self.sheet_pictures = {}        # {(row, column): picture inside the workbook} for the chosen sheet
+        self._photo_cache = {}
         self.sheet_headers = []
         self.sheet_rows = []
         self.columns = []               # column profiles (kind, sample, …)
@@ -3067,7 +3577,7 @@ class CertificateGeneratorApp(QMainWindow):
         return card
 
     def _build_text_card(self):
-        card = Section("Text fields")
+        card = Section("Fields")
         self.add_btn = card.add_action("Add", self._show_add_menu, "Place another column on the certificate")
         self.detect_text = QLabel()
         self.detect_text.setObjectName("detectText")
@@ -3309,8 +3819,8 @@ class CertificateGeneratorApp(QMainWindow):
             stamp = None
         if self._book_cache and self._book_cache[0] == path and self._book_cache[1] == stamp:
             return self._book_cache[2]
-        book = read_workbook(path)
-        self._book_cache = (path, stamp, book)
+        book, pictures = read_workbook(path)
+        self._book_cache = (path, stamp, book, pictures)
         return book
 
     def _ask_sheet(self, book, current=None, anchor=None):
@@ -3373,6 +3883,9 @@ class CertificateGeneratorApp(QMainWindow):
         self.template_row.set_file(os.path.basename(path), describe_page(width, height))
         self.canvas.page_w, self.canvas.page_h = width, height
         for layer in self.layers:
+            if is_photo(layer):
+                ensure_photo_box(layer, width, height)
+                continue
             if not 0 <= float(layer.get("y") or 0) <= height:
                 layer["y"] = round(height * 0.5, 1)
             if layer.get("x") is not None and not 0 <= float(layer["x"]) <= width:
@@ -3408,6 +3921,7 @@ class CertificateGeneratorApp(QMainWindow):
         path = self.names_file_path
         self.sheet_headers, self.sheet_rows, self.columns = [], [], []
         self.sheet_names = []
+        self.sheet_pictures = {}
         error = None
         if path:
             if not os.path.exists(path):
@@ -3419,7 +3933,8 @@ class CertificateGeneratorApp(QMainWindow):
                     if self.sheet_name not in book:
                         self.sheet_name = self.sheet_names[0] if self.sheet_names else None
                     self.sheet_headers, self.sheet_rows = book.get(self.sheet_name, ([], []))
-                    self.columns = profile_columns(self.sheet_headers, self.sheet_rows)
+                    self.sheet_pictures = self._book_cache[3].get(self.sheet_name, {}) if self._book_cache else {}
+                    self.columns = profile_columns(self.sheet_headers, self.sheet_rows, self.sheet_pictures)
                 except Exception as exc:
                     error = f"Couldn't read it: {exc}"
         if self.sheet_headers:
@@ -3456,7 +3971,41 @@ class CertificateGeneratorApp(QMainWindow):
     def key_column(self):
         if self.file_name_column and (not self.sheet_headers or self.file_name_column in self.sheet_headers):
             return self.file_name_column
-        return self.layers[0]["column"] if self.layers else None
+        text_layers = self.text_layers()
+        return text_layers[0]["column"] if text_layers else None
+
+    def text_layers(self):
+        return [l for l in self.layers if not is_photo(l)]
+
+    def photo_for(self, layer, record):
+        """The row's picture for a photo field (upright, at most 900 px), or None."""
+        if not record or layer["column"] not in self.sheet_headers:
+            return None
+        picture = self.sheet_pictures.get((record.get(ROW_INDEX), self.sheet_headers.index(layer["column"])))
+        if not picture:
+            return None
+        key = (self.names_file_path, self._book_cache[1] if self._book_cache else None, picture)
+        if key not in self._photo_cache:
+            pm = QPixmap()
+            try:
+                img = ImageOps.exif_transpose(Image.open(io.BytesIO(read_picture(self.names_file_path, picture))))
+                img = img.convert("RGBA")
+                img.thumbnail((900, 900))
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                pm.loadFromData(buf.getvalue())
+            except Exception:
+                pm = QPixmap()
+            if len(self._photo_cache) > 300:
+                self._photo_cache.clear()
+            self._photo_cache[key] = None if pm.isNull() else pm
+        return self._photo_cache[key]
+
+    def layer_summary(self, layer, record):
+        """The muted line under a field's name: its value in this row, or whether a picture is there."""
+        if is_photo(layer):
+            return "Picture in this row" if self.photo_for(layer, record) else "No picture in this row"
+        return self.layer_text(layer, record) or "Empty in this row"
 
     def _rebuild_records(self):
         self.records = build_records(self.sheet_headers, self.sheet_rows, self.key_column()) if self.sheet_headers else []
@@ -3494,16 +4043,22 @@ class CertificateGeneratorApp(QMainWindow):
     # ------------------------------------------------------------- layers
     def _default_y(self, size):
         page_h = self.canvas.page_h or 612.0
-        if not self.layers:
+        text_layers = self.text_layers()
+        if not text_layers:
             return round(page_h * 0.48, 1)
-        lowest = min(float(l.get("y") or 0) for l in self.layers)
+        lowest = min(float(l.get("y") or 0) for l in text_layers)
         y = lowest - max(size * 1.9, 26.0)
         return round(y if y > size else page_h * 0.3, 1)
 
     def _add_layer(self, header, refresh=True, open_style=True):
         info = self.column_info(header) or {}
-        layer = new_layer(header, info.get("kind", "text"), like=self.layers[0] if self.layers else None)
-        layer["y"] = self._default_y(layer["size"])
+        if info.get("kind") == "image":
+            layer = new_photo_layer(header)
+            ensure_photo_box(layer, self.canvas.page_w, self.canvas.page_h)
+        else:
+            text_layers = self.text_layers()
+            layer = new_layer(header, info.get("kind", "text"), like=text_layers[0] if text_layers else None)
+            layer["y"] = self._default_y(layer["size"])
         if refresh:
             self.checkpoint()
         self.layers.append(layer)
@@ -3558,14 +4113,17 @@ class CertificateGeneratorApp(QMainWindow):
         for row in self._layer_rows:
             info = self.column_info(row.layer["column"]) or {}
             detected = self._detected is not None and self._detected["header"] == row.layer["column"]
-            row.refresh(info.get("letter", ""), self.layer_text(row.layer, record), self.qt_family_for(row.layer), detected)
+            if is_photo(row.layer):
+                row.refresh_photo(info.get("letter", ""), self.photo_for(row.layer, record))
+            else:
+                row.refresh(info.get("letter", ""), self.layer_text(row.layer, record), self.qt_family_for(row.layer), detected)
         self._refresh_row_selection()
 
     def _refresh_row_selection(self):
         sel = self.canvas.selected
         for row in self._layer_rows:
             on = (self.popover.isVisible() and self.popover.layer is row.layer) or (
-                sel is not None and sel[0] == "text" and sel[1] is row.layer)
+                sel is not None and sel[0] in ("text", "photo") and sel[1] is row.layer)
             set_prop(row, "selected", bool(on))
         for chip in self._sig_chips:
             set_prop(chip, "selected", bool(sel is not None and sel[0] == "sig" and sel[1] is chip.sig))
@@ -3603,6 +4161,8 @@ class CertificateGeneratorApp(QMainWindow):
         menu = style_menu(QMenu(self))
         current = self.key_column()
         for header in self.sheet_headers:
+            if (self.column_info(header) or {}).get("kind") == "image":
+                continue
             action = menu.addAction(header)
             action.setCheckable(True)
             action.setChecked(header == current)
@@ -3630,7 +4190,7 @@ class CertificateGeneratorApp(QMainWindow):
         self.side_scroll.ensureWidgetVisible(row, 0, 24)
         was_visible = self.popover.isVisible()
         self.popover.load(layer)
-        self.canvas.select(("text", layer))
+        self.canvas.select(("photo" if is_photo(layer) else "text", layer))
         self.popover.show()
         self._position_popover()
         self.popover.raise_()
@@ -3709,8 +4269,8 @@ class CertificateGeneratorApp(QMainWindow):
         sel = self.canvas.selected
         if sel is None:
             sel_key = None
-        elif sel[0] == "text":
-            sel_key = ("text", sel[1]["column"])
+        elif sel[0] in ("text", "photo"):
+            sel_key = (sel[0], sel[1]["column"])
         else:
             sel_key = ("sig", next((i for i, s in enumerate(self.signatures) if s is sel[1]), -1))
         popover_column = self.popover.layer["column"] if self.popover.isVisible() and self.popover.layer else None
@@ -3730,9 +4290,9 @@ class CertificateGeneratorApp(QMainWindow):
         if reopen is not None:
             self.popover.load(reopen)
             self._position_popover()
-        if sel_key and sel_key[0] == "text":
+        if sel_key and sel_key[0] in ("text", "photo"):
             match = next((l for l in self.layers if l["column"] == sel_key[1]), None)
-            self.canvas.select(("text", match) if match else None)
+            self.canvas.select((sel_key[0], match) if match else None)
         elif sel_key and 0 <= sel_key[1] < len(self.signatures):
             self.canvas.select(("sig", self.signatures[sel_key[1]]))
         self._refresh_row_selection()
@@ -3747,7 +4307,7 @@ class CertificateGeneratorApp(QMainWindow):
         if selected is None:
             return
         kind, obj = selected
-        if kind == "text":
+        if kind in ("text", "photo"):
             self.remove_layer(obj)
         else:
             self.remove_signature(obj)
@@ -3923,7 +4483,7 @@ class CertificateGeneratorApp(QMainWindow):
 
     def _on_canvas_selection(self):
         sel = self.canvas.selected
-        if sel and sel[0] == "text" and self.popover.isVisible() and self.popover.layer is not sel[1]:
+        if sel and sel[0] in ("text", "photo") and self.popover.isVisible() and self.popover.layer is not sel[1]:
             self.open_popover(sel[1])
         elif sel and sel[0] == "sig":
             self.close_popover()
@@ -4011,8 +4571,7 @@ class CertificateGeneratorApp(QMainWindow):
         self._refresh_layer_rows()
         self._update_nav()
         if self.popover.isVisible() and self.popover.layer is not None:
-            value = self.layer_text(self.popover.layer, self.current_record())
-            self.popover.subtitle.setText(value or "Empty in this row")
+            self.popover.subtitle.setText(self.layer_summary(self.popover.layer, self.current_record()))
 
     # --------------------------------------------------------- generation
     def _validate(self):
@@ -4028,7 +4587,7 @@ class CertificateGeneratorApp(QMainWindow):
             problems.append("Choose where to save the certificates.")
         if not self.layers:
             problems.append("Add at least one column to the certificate.")
-        elif any(not self.layer_font_path(l) for l in self.layers):
+        elif any(not self.layer_font_path(l) for l in self.text_layers()):
             self.font_row.set_error(True, "Needed for the text")
             problems.append("Choose a font for the text.")
         if self.sheet_headers and self.layers and not self.records:
@@ -4045,7 +4604,10 @@ class CertificateGeneratorApp(QMainWindow):
             return
         layers = []
         for layer in self.layers:
-            ensure_layer_box(layer, self.canvas.page_w)
+            if is_photo(layer):
+                ensure_photo_box(layer, self.canvas.page_w, self.canvas.page_h)
+            else:
+                ensure_layer_box(layer, self.canvas.page_w)
             spec = {key: layer.get(key) for key in LAYER_KEYS}
             spec["font"] = self.layer_font_path(layer)
             spec["qt_family"] = self.qt_family_for(layer)
@@ -4073,15 +4635,21 @@ class CertificateGeneratorApp(QMainWindow):
         self.generate_btn.setText(GENERATE_LABEL)
         self.progress_bar.setVisible(False)
 
-    def _on_generation_done(self, folder, total):
+    def _on_generation_done(self, folder, total, missing=None):
         self._reset_generate_ui()
         plural = "s" if total != 1 else ""
         where = os.path.basename(folder.rstrip("/\\")) or folder
-        self._set_status(f"Saved {total} certificate{plural} to {where}.", "ok")
+        missing = list(dict.fromkeys(missing or []))
+        note = f" {len(missing)} had no picture." if missing else ""
+        self._set_status(f"Saved {total} certificate{plural} to {where}.{note}", "ok")
         box = QMessageBox(self)
         box.setWindowTitle("Done")
         box.setIcon(QMessageBox.Information)
-        box.setText(f"{total} certificate{plural} saved.")
+        text = f"{total} certificate{plural} saved."
+        if missing:
+            shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+            text += f"\n\n{len(missing)} had no picture, so their photo space is empty: {shown}."
+        box.setText(text)
         open_btn = box.addButton("Open folder", QMessageBox.AcceptRole)
         box.addButton("Close", QMessageBox.RejectRole)
         box.exec()
@@ -4127,7 +4695,7 @@ class CertificateGeneratorApp(QMainWindow):
             self._set_status("Now choose the certificate template.")
         elif not self.layers:
             self._set_status("Add a column to place it on the certificate.")
-        elif not self.font_path and not all(l.get("font") for l in self.layers):
+        elif not self.font_path and not all(l.get("font") for l in self.text_layers()):
             self._set_status("Choose a font for the text.")
         elif not self.output_folder_path:
             self._set_status("Choose where to save the certificates.")
