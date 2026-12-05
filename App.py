@@ -22,7 +22,29 @@ import xml.etree.ElementTree as ET
 # --- Console output: a coloured banner, then one quiet line per step (same look as Pulse) ---
 
 # Application version for comparison with GitHub Releases (semantic version without leading 'v')
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.3.0"
+
+# Default raw URL for HTTP updater (can be overridden by APP_UPDATE_URL env)
+GITHUB_RAW_APP_URL = os.environ.get(
+    "APP_UPDATE_URL",
+    "https://raw.githubusercontent.com/sieffreezingman46/Certificate-Generator/main/App.py"
+).strip()
+
+# Default exe URL for frozen self-updater (can be overridden by APP_UPDATE_EXE_URL env)
+APP_UPDATE_EXE_URL = os.environ.get(
+    "APP_UPDATE_EXE_URL",
+    "https://github.com/sieffreezingman46/Certificate-Generator/releases/latest/download/CertificateGenerator.exe"
+).strip()
+
+
+# GitHub Releases API for version discovery
+GITHUB_RELEASES_API = os.environ.get(
+    "APP_RELEASES_API",
+    "https://api.github.com/repos/sieffreezingman46/Certificate-Generator/releases/latest"
+).strip()
+
+PENDING_UPDATE = None        # found before the window opens; the app asks about it once the window is up
+_RESTART_AFTER_QUIT = False  # set when the user chose "Update and restart"
 
 PURPLE, DIM, RESET = "\033[38;2;142;68;173m", "\033[2m", "\033[0m"  # the app's purple, #8E44AD
 _COLOUR_CODE = re.compile(r"(\033\[[0-9;]*m)")
@@ -144,11 +166,50 @@ def step(label, text):
 
 
 def _print_exit_and_wait():
+    """Printed as the app quits. It used to also wait two seconds, which on macOS kept the
+    Python process (and its terminal) busy after the window was gone."""
     try:
-        status("Exiting....")
-        time.sleep(2)
+        if not _RESTART_AFTER_QUIT:
+            status("Exiting....")
     except Exception:
         pass
+
+
+def _git(repo_dir, *args, timeout=20):
+    """Run git without ever waiting on a prompt: no terminal input, no password or SSH host-key
+    questions, and a time limit. A failure comes back as a non-zero result, never an exception."""
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    env["GIT_MERGE_AUTOEDIT"] = "no"
+    try:
+        return subprocess.run(["git", *args], cwd=str(repo_dir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(["git", *args], 1, "", str(exc))
+
+
+def _urlopen(url, timeout):
+    """urllib with a certificate bundle that works on python.org builds for macOS too."""
+    try:
+        import ssl
+        import certifi
+        return urllib.request.urlopen(url, timeout=timeout, context=ssl.create_default_context(cafile=certifi.where()))
+    except ImportError:
+        return urllib.request.urlopen(url, timeout=timeout)
+
+
+def _published_app_py(timeout=10):
+    try:
+        with _urlopen(GITHUB_RAW_APP_URL, timeout) as resp:
+            return resp.read() or None
+    except Exception:
+        return None
+
+
+def _same_text(a, b):
+    return a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
 
 
 def get_session_file_path():
@@ -188,35 +249,46 @@ def load_session_data():
         return {}
 
 def pre_start_update_check():
-    """Print-only update check that runs before package checks.
-    Uses git to compare local and remote; does not modify files or restart.
-    """
+    """Before the package checks: is a newer version out? From a git checkout this compares with
+    the remote; App.py on its own is compared with the published App.py. Nothing is changed here:
+    once the window is open the app asks whether to update and restart."""
+    global PENDING_UPDATE
     try:
         step("update", "initializing...")
+        if getattr(sys, "frozen", False):
+            step("update", f"packaged app {DIM}(checked after UI loads){RESET}")
+            return
         repo_dir = Path(__file__).resolve().parent
         if not (repo_dir / ".git").exists():
-            step("update", f"not a git repository {DIM}(skipped){RESET}")
+            step("update", "not a git repository, checking the published App.py...")
+            remote = _published_app_py()
+            if remote is None:
+                step("update", f"couldn't reach GitHub {DIM}(skipped){RESET}")
+                return
+            if _same_text(Path(__file__).resolve().read_bytes(), remote):
+                step("update", "up to date ✓")
+                return
+            PENDING_UPDATE = {"kind": "file", "data": remote, "notes": []}
+            step("update", "a newer App.py is available")
+            step("update", "will ask after UI loads")
             return
 
-        def run_git(*args):
-            return subprocess.run(["git", *args], cwd=str(repo_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
         step("update", "fetching remote refs...")
-        run_git("fetch", "--all", "--prune", "--quiet")
-        step("update", "fetched")
+        fetched = _git(repo_dir, "fetch", "--all", "--prune", "--quiet", timeout=20)
+        step("update", "fetched" if fetched.returncode == 0 else f"fetch failed {DIM}(comparing with what's known){RESET}")
 
-        res_branch = run_git("rev-parse", "--abbrev-ref", "HEAD")
+        res_branch = _git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD", timeout=10)
         branch = (res_branch.stdout or "").strip()
         if res_branch.returncode != 0 or branch == "HEAD":
             step("update", f"branch detached or unknown {DIM}(skipped){RESET}")
             return
 
-        res_upstream = run_git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        res_upstream = _git(repo_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", timeout=10)
         upstream_ref = res_upstream.stdout.strip() if res_upstream.returncode == 0 else f"origin/{branch}"
         step("update", f"upstream {DIM}{upstream_ref}{RESET}")
 
-        res_local = run_git("rev-parse", "HEAD")
-        res_remote = run_git("rev-parse", upstream_ref)
+        res_local = _git(repo_dir, "rev-parse", "HEAD", timeout=10)
+        res_remote = _git(repo_dir, "rev-parse", upstream_ref, timeout=10)
         if res_local.returncode != 0 or res_remote.returncode != 0:
             step("update", f"compare failed {DIM}(skipped){RESET}")
             return
@@ -226,8 +298,15 @@ def pre_start_update_check():
         if not local_sha or not remote_sha or local_sha == remote_sha:
             step("update", "up to date ✓")
             return
+        incoming = _git(repo_dir, "rev-list", "--count", f"HEAD..{upstream_ref}", timeout=10)
+        if incoming.returncode == 0 and incoming.stdout.strip() == "0":
+            step("update", f"ahead of {upstream_ref} {DIM}(nothing to update){RESET}")
+            return
+        notes = _git(repo_dir, "log", "--format=%s", f"HEAD..{upstream_ref}", timeout=10).stdout.splitlines()
+        PENDING_UPDATE = {"kind": "git", "repo": repo_dir, "upstream": upstream_ref,
+                          "notes": [n.strip() for n in notes if n.strip()]}
         step("update", f"behind {DIM}{local_sha[:7]} → {remote_sha[:7]}{RESET}")
-        step("update", "will apply after UI loads")
+        step("update", "will ask after UI loads")
     except Exception:
         step("update", f"error {DIM}(pre-flight check skipped){RESET}")
 
@@ -304,7 +383,7 @@ from PySide6.QtWidgets import (
     QButtonGroup, QAbstractButton, QAbstractSpinBox, QStackedWidget
 )
 from PySide6.QtCore import (
-    Qt, QThread, Signal, QTimer, QSize, QRect, QRectF, QPoint, QPointF, QEvent,
+    Qt, QThread, QObject, Signal, QTimer, QSize, QRect, QRectF, QPoint, QPointF, QEvent,
     QByteArray, QPropertyAnimation, QEasingCurve
 )
 from PySide6.QtGui import (
@@ -313,26 +392,6 @@ from PySide6.QtGui import (
     QPalette, QDoubleValidator, QShortcut, QKeySequence
 )
 from PySide6.QtSvg import QSvgRenderer
-# Default raw URL for HTTP updater (can be overridden by APP_UPDATE_URL env)
-GITHUB_RAW_APP_URL = os.environ.get(
-    "APP_UPDATE_URL",
-    "https://raw.githubusercontent.com/sieffreezingman46/Certificate-Generator/main/App.py"
-).strip()
-
-# Default exe URL for frozen self-updater (can be overridden by APP_UPDATE_EXE_URL env)
-APP_UPDATE_EXE_URL = os.environ.get(
-    "APP_UPDATE_EXE_URL",
-    "https://github.com/sieffreezingman46/Certificate-Generator/releases/latest/download/CertificateGenerator.exe"
-).strip()
-
-
-# GitHub Releases API for version discovery
-GITHUB_RELEASES_API = os.environ.get(
-    "APP_RELEASES_API",
-    "https://api.github.com/repos/sieffreezingman46/Certificate-Generator/releases/latest"
-).strip()
-
-
 def _parse_version_tag(tag: str) -> str:
     try:
         if not tag:
@@ -364,72 +423,6 @@ def _compare_versions(a: str, b: str) -> int:
         return 0
     except Exception:
         return 0
-
-
-class UpdateDownloadWorker(QThread):
-    """Background downloader that fetches latest EXE and stages swap, then signals restart."""
-    ready_to_restart = Signal()
-
-    def run(self):
-        try:
-            # Download latest exe bytes
-            remote_bytes = _download_remote_exe_bytes(APP_UPDATE_EXE_URL)
-            if not remote_bytes:
-                return
-            started = _start_exe_swap_with_bytes(remote_bytes)
-            if started:
-                self.ready_to_restart.emit()
-        except Exception:
-            pass
-
-
-def http_update_app_py_if_needed(parent_window=None) -> bool:
-    """HTTP fallback updater: downloads App.py from GITHUB_RAW_APP_URL and overwrites
-    local App.py if content differs. Returns True if an update was written.
-    Safe to call both when running from source and when frozen.
-    """
-    try:
-        # Never write App.py alongside a packaged exe
-        if getattr(sys, "frozen", False):
-            return False
-        if not GITHUB_RAW_APP_URL:
-            return False
-
-        # Determine install root depending on frozen state
-        if getattr(sys, "frozen", False):
-            install_root = Path(sys.executable).resolve().parent
-        else:
-            install_root = Path(__file__).resolve().parent
-
-        target_path = install_root / "App.py"
-        # Fetch remote content
-        with urllib.request.urlopen(GITHUB_RAW_APP_URL, timeout=10) as resp:
-            remote_bytes = resp.read()
-        if not remote_bytes:
-            return False
-
-        # If local file missing, write it
-        if not target_path.exists():
-            with open(target_path, "wb") as f:
-                f.write(remote_bytes)
-            return True
-
-        # Compare and update if different
-        try:
-            with open(target_path, "rb") as f:
-                local_bytes = f.read()
-        except Exception:
-            local_bytes = b""
-        if local_bytes == remote_bytes:
-            return False
-
-        # Overwrite
-        with open(target_path, "wb") as f:
-            f.write(remote_bytes)
-        return True
-    except Exception:
-        return False
-
 
 
 def _sha256_of_bytes(data: bytes) -> str:
@@ -561,160 +554,172 @@ def _start_exe_swap_with_bytes(remote_bytes: bytes) -> bool:
         return False
 
 
-class UpdateCheckWorker(QThread):
-    """Background worker to perform update checks without blocking UI."""
-    update_available = Signal()
-    no_update = Signal()
-    updating_started = Signal()
-    restart_requested = Signal()
+class _MainThreadCall(QObject):
+    """Lets background threads hand a callback to the GUI thread."""
+    call = Signal(object)
 
-    def __init__(self, parent_window=None, parent=None):
-        super().__init__(parent)
-        self.parent_window = parent_window
+    def __init__(self):
+        super().__init__()
+        self.call.connect(lambda fn: fn(), Qt.QueuedConnection)
 
-    def run(self):
+
+_main_thread_call = None
+
+
+def run_in_background(work, done):
+    """Run work() on a daemon thread, then done(result) on the GUI thread. Daemon threads never
+    keep the app from quitting, which QThreads still running at exit did (and on macOS that left
+    Python behind after the window closed)."""
+    global _main_thread_call
+    if _main_thread_call is None:
+        _main_thread_call = _MainThreadCall()  # created on the GUI thread
+
+    def runner():
         try:
-            # Packaged: check latest release tag and prompt user before downloading
-            if getattr(sys, "frozen", False):
-                try:
-                    # Use GitHub Releases API to compare semantic versions when available
-                    latest_tag = ""
-                    try:
-                        with urllib.request.urlopen(GITHUB_RELEASES_API, timeout=10) as resp:
-                            data = json.loads(resp.read().decode('utf-8', errors='ignore') or '{}')
-                            latest_tag = _parse_version_tag(data.get('tag_name') or '')
-                    except Exception:
-                        latest_tag = ""
-
-                    local_ver = APP_VERSION
-                    if latest_tag and _compare_versions(local_ver, latest_tag) < 0:
-                        self.update_available.emit()
-                    else:
-                        # Fallback to hash compare if API did not yield newer
-                        remote_bytes = _download_remote_exe_bytes(APP_UPDATE_EXE_URL)
-                        if remote_bytes:
-                            current_exe = Path(sys.executable).resolve()
-                            remote_hash = _sha256_of_bytes(remote_bytes)
-                            local_hash = _sha256_of_file(current_exe)
-                            if remote_hash and local_hash and remote_hash != local_hash:
-                                self.update_available.emit()
-                            else:
-                                self.no_update.emit()
-                except Exception:
-                    pass
-                return
-
-            # Source tree: git or HTTP App.py fallback
-            repo_dir = Path(__file__).resolve().parent
-            if not (repo_dir / ".git").exists():
-                try:
-                    http_update_app_py_if_needed(self.parent_window)
-                except Exception:
-                    pass
-                return
-
-            def run_git(*args, raise_on_error=True):
-                result = subprocess.run([
-                    "git", *args
-                ], cwd=str(repo_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                if raise_on_error and result.returncode != 0:
-                    raise RuntimeError(result.stderr.strip() or "git command failed")
-                return result
-
-            run_git("fetch", "--all", "--prune", "--quiet", raise_on_error=False)
-            res_branch = run_git("rev-parse", "--abbrev-ref", "HEAD", raise_on_error=False)
-            branch = (res_branch.stdout or "").strip()
-            if res_branch.returncode != 0 or branch == "HEAD":
-                return
-
-            res_upstream = run_git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", raise_on_error=False)
-            if res_upstream.returncode == 0:
-                upstream_ref = res_upstream.stdout.strip()
-            else:
-                upstream_ref = f"origin/{branch}"
-
-            res_local = run_git("rev-parse", "HEAD", raise_on_error=False)
-            res_remote = run_git("rev-parse", upstream_ref, raise_on_error=False)
-            if res_local.returncode != 0 or res_remote.returncode != 0:
-                return
-
-            local_sha = (res_local.stdout or "").strip()
-            remote_sha = (res_remote.stdout or "").strip()
-            if not local_sha or not remote_sha or local_sha == remote_sha:
-                return
-
-            pull = run_git("pull", "--rebase", "--autostash", raise_on_error=False)
-            if pull.returncode != 0:
-                return
-
-            # Restart to apply source updates
-            self.restart_requested.emit()
+            result = work()
         except Exception:
-            # Never block or crash on updater
-            pass
+            result = None
+        try:
+            _main_thread_call.call.emit(lambda: done(result))
+        except Exception:
+            pass  # the app is already gone
+
+    threading.Thread(target=runner, daemon=True).start()
+
+
+def _frozen_update_available():
+    """Packaged app: is a newer release out? Compares the release tag, else the exe itself."""
+    latest_tag = ""
+    try:
+        with _urlopen(GITHUB_RELEASES_API, 10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            latest_tag = _parse_version_tag(data.get("tag_name") or "")
+    except Exception:
+        latest_tag = ""
+    if latest_tag and _compare_versions(APP_VERSION, latest_tag) < 0:
+        return True
+    remote_bytes = _download_remote_exe_bytes(APP_UPDATE_EXE_URL)
+    if not remote_bytes:
+        return False
+    remote_hash = _sha256_of_bytes(remote_bytes)
+    local_hash = _sha256_of_file(Path(sys.executable).resolve())
+    return bool(remote_hash and local_hash and remote_hash != local_hash)
+
+
+def _busy_dialog(parent_window, text):
+    from PySide6.QtWidgets import QProgressDialog
+    dlg = QProgressDialog(text, None, 0, 0, parent_window)
+    dlg.setWindowTitle("Updating App")
+    dlg.setCancelButton(None)
+    dlg.setAutoClose(False)
+    dlg.setAutoReset(False)
+    dlg.setWindowModality(Qt.ApplicationModal)
+    dlg.setMinimumDuration(0)
+    dlg.show()
+    return dlg
+
+
+def _offer_exe_update(parent_window):
+    """Packaged app: ask, then download the new exe and swap it in after the app closes."""
+    install_btn, later_btn = QMessageBox.Yes, QMessageBox.No
+    reply = QMessageBox.question(parent_window, "Update Available",
+                                 "A new version is available. Install now or later?",
+                                 install_btn | later_btn, install_btn)
+    if reply != install_btn:
+        return
+    dlg = _busy_dialog(parent_window, "Updating App...")
+
+    def finished(started):
+        dlg.close()
+        if started:
+            QTimer.singleShot(50, lambda: QApplication.instance().quit())
+        else:
+            QMessageBox.warning(parent_window, "Update", "The update couldn't be downloaded. Try again later.")
+
+    run_in_background(lambda: _start_exe_swap_with_bytes(_download_remote_exe_bytes(APP_UPDATE_EXE_URL)), finished)
+
+
+def apply_source_update(pending):
+    """Bring the source copy up to date. Returns (ok, message). A git copy is only fast-forwarded,
+    and only when it has no changes of its own, so it can never be left half-updated."""
+    if pending.get("kind") == "file":
+        target = Path(__file__).resolve()
+        temp = target.with_name(target.name + ".new")
+        temp.write_bytes(pending["data"])
+        os.replace(temp, target)
+        return True, ""
+    repo = pending["repo"]
+    changes = _git(repo, "status", "--porcelain", "--untracked-files=no", timeout=15)
+    if changes.returncode == 0 and changes.stdout.strip():
+        return False, ("This copy of the app has changes of its own, so it wasn't updated automatically. "
+                       "Update it with git pull when you're ready.")
+    pull = _git(repo, "pull", "--ff-only", timeout=120)
+    if pull.returncode != 0:
+        detail = ((pull.stderr or pull.stdout or "").strip().splitlines() or ["git pull failed"])[-1]
+        return False, f"The update couldn't be applied.\n\n{detail}"
+    return True, ""
+
+
+def request_restart():
+    """Quit now; main() then starts the updated app in this one's place."""
+    global _RESTART_AFTER_QUIT
+    _RESTART_AFTER_QUIT = True
+    QApplication.instance().quit()
+
+
+def restart_app():
+    """Start the updated App.py in place of this one (the same way Pulse does). macOS and Linux:
+    the new version replaces this process, in the same terminal, so nothing is left behind.
+    Windows: the terminal stays with the new version until it quits."""
+    status("Restarting...")
+    args = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        sys.exit(subprocess.call(args))
+    os.execv(sys.executable, args)
+
+
+def _offer_source_update(parent_window, pending):
+    """Running from source: ask "Update and restart now?", listing what's new."""
+    box = QMessageBox(parent_window)
+    box.setWindowTitle("Update Available")
+    box.setIcon(QMessageBox.Information)
+    box.setText("A new version of Certificate Generator is available.\nUpdate and restart now?")
+    notes = pending.get("notes") or []
+    if notes:
+        shown = "\n".join(f"• {note}" for note in notes[:6]) + ("\n• …" if len(notes) > 6 else "")
+        box.setInformativeText(f"What's new:\n{shown}")
+    update_btn = box.addButton("Update and restart", QMessageBox.AcceptRole)
+    box.addButton("Later", QMessageBox.RejectRole)
+    box.setDefaultButton(update_btn)
+    box.exec()
+    if box.clickedButton() is not update_btn:
+        return
+    dlg = _busy_dialog(parent_window, "Updating App...")
+
+    def finished(result):
+        dlg.close()
+        ok, message = result or (False, "The update didn't finish.")
+        if ok:
+            request_restart()
+        else:
+            QMessageBox.warning(parent_window, "Update", message)
+
+    run_in_background(lambda: apply_source_update(pending), finished)
 
 
 def check_for_updates_on_startup(parent_window=None):
-    """Kick off a background update check without blocking UI.
-    If called by a manual action, pass show_no_update=True to inform the user when up-to-date.
-    """
+    """After the window opens: offer the update found before startup (running from source), or
+    look for a newer release in the background (packaged app)."""
     try:
-        app = QApplication.instance()
-        worker = UpdateCheckWorker(parent_window=parent_window, parent=app)
-        # Prompt user and optionally start download-and-swap
-        def _notify_available():
-            try:
-                if parent_window is not None:
-                    # Custom button labels: Install / Later
-                    install_btn = QMessageBox.Yes
-                    later_btn = QMessageBox.No
-                    reply = QMessageBox.question(
-                        parent_window,
-                        "Update Available",
-                        "A new version is available. Install now or later?",
-                        install_btn | later_btn,
-                        install_btn
-                    )
-                    if reply == install_btn:
-                        # Show progress dialog
-                        from PySide6.QtWidgets import QProgressDialog
-                        dlg = QProgressDialog("Updating App...", None, 0, 0, parent_window)
-                        dlg.setWindowTitle("Updating App")
-                        dlg.setCancelButton(None)
-                        dlg.setAutoClose(False)
-                        dlg.setAutoReset(False)
-                        dlg.setWindowModality(Qt.ApplicationModal)
-                        dlg.setMinimumDuration(0)
-                        dlg.show()
-                        setattr(parent_window, "_update_progress_dialog", dlg)
-
-                        # Start background download and swap
-                        downloader = UpdateDownloadWorker(parent=app)
-                        def _on_ready():
-                            try:
-                                # Close dialog if present
-                                d = getattr(parent_window, "_update_progress_dialog", None)
-                                if d is not None:
-                                    d.close()
-                            except Exception:
-                                pass
-                            QTimer.singleShot(50, lambda: QApplication.instance().quit())
-                        downloader.ready_to_restart.connect(_on_ready)
-                        downloader.start()
-            except Exception:
-                pass
-
-        # Optional notification when already up-to-date (used by manual check)
-        def _notify_no_update():
-            try:
-                if parent_window is not None and getattr(parent_window, "_manual_update_invocation", False):
-                    QMessageBox.information(parent_window, "You're up to date", "You already have the latest version.")
-            except Exception:
-                pass
-
-        worker.update_available.connect(_notify_available)
-        worker.no_update.connect(_notify_no_update)
-        worker.start()
+        if getattr(sys, "frozen", False):
+            run_in_background(_frozen_update_available,
+                              lambda found: _offer_exe_update(parent_window) if found else None)
+        elif PENDING_UPDATE:
+            _offer_source_update(parent_window, PENDING_UPDATE)
     except Exception:
         pass
 
@@ -1122,6 +1127,7 @@ _X_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _X_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _X_PKG = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _X_RD = "{http://schemas.microsoft.com/office/spreadsheetml/2017/richdata}"
+_X_WEBIMG = "{http://schemas.microsoft.com/office/spreadsheetml/2020/richdatawebimage}"
 _CELL_REF = re.compile(r"([A-Z]+)(\d+)")
 
 
@@ -1141,7 +1147,9 @@ def _zip_rels(z, part):
 
 
 def read_cell_pictures(path):
-    """Pictures placed inside cells (Excel's "Place in Cell"), which pandas and openpyxl can't see.
+    """Pictures inside cells, which pandas and openpyxl can't see: Excel's "Place in Cell" pictures,
+    and pictures from the =IMAGE("https://...") formula (the copy Excel saves in the file is used,
+    nothing is downloaded).
     Returns {sheet name: {(data row, column index): picture file inside the workbook}}, where data
     row 0 is the row under the header. Each cell points through Excel's rich-value tables:
     cell vm -> value metadata -> rich value -> image relationship -> xl/media/..."""
@@ -1151,26 +1159,43 @@ def read_cell_pictures(path):
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
             parts = ("xl/workbook.xml", "xl/metadata.xml", "xl/richData/rdrichvalue.xml",
-                     "xl/richData/rdrichvaluestructure.xml", "xl/richData/richValueRel.xml")
+                     "xl/richData/rdrichvaluestructure.xml")
             if not all(part in names for part in parts):
                 return {}
-            # Rich value structures: where each keeps its picture number
-            image_key = []
+            # Rich value structures: where each keeps its picture number, and which kind it is
+            image_key = []  # per structure: ("local" | "web", position of the number) or None
             for st in ET.fromstring(z.read("xl/richData/rdrichvaluestructure.xml")).findall(_X_RD + "s"):
-                keys = [k.get("n") for k in st.findall(_X_RD + "k")]
-                image_key.append(keys.index("_rvRel:LocalImageIdentifier") if "_rvRel:LocalImageIdentifier" in keys else None)
-            rel_ids = [rel.get(_X_REL + "id") for rel in ET.fromstring(z.read("xl/richData/richValueRel.xml"))]
-            rel_paths = _zip_rels(z, "xl/richData/richValueRel.xml")
+                keys = [k.get("n") or "" for k in st.findall(_X_RD + "k")]
+                found = None
+                for pos, key in enumerate(keys):
+                    if key == "_rvRel:LocalImageIdentifier":
+                        found = ("local", pos)
+                    elif key.endswith("WebImageIdentifier"):
+                        found = ("web", pos)
+                image_key.append(found)
+            rel_part = "xl/richData/richValueRel.xml"  # absent when every picture comes from IMAGE()
+            rel_ids = [rel.get(_X_REL + "id") for rel in ET.fromstring(z.read(rel_part))] if rel_part in names else []
+            rel_paths = _zip_rels(z, rel_part) if rel_part in names else {}
+            web_copies = []  # IMAGE() pictures: the saved copy of each, in order
+            web_part = "xl/richData/rdRichValueWebImage.xml"
+            if web_part in names:
+                web_rels = _zip_rels(z, web_part)
+                for srd in ET.fromstring(z.read(web_part)).findall(_X_WEBIMG + "webImageSrd"):
+                    blip = srd.find(_X_WEBIMG + "blip")
+                    web_copies.append(web_rels.get(blip.get(_X_REL + "id")) if blip is not None else None)
             rich = []  # rich value number -> picture file, or None for other kinds of rich value
             for rv in ET.fromstring(z.read("xl/richData/rdrichvalue.xml")).findall(_X_RD + "rv"):
                 s_idx = int(rv.get("s", "0"))
                 values = [v.text for v in rv.findall(_X_RD + "v")]
-                pos = image_key[s_idx] if s_idx < len(image_key) else None
+                kind_pos = image_key[s_idx] if s_idx < len(image_key) else None
                 picture = None
-                if pos is not None and pos < len(values):
-                    n = int(values[pos])
-                    picture = rel_paths.get(rel_ids[n]) if n < len(rel_ids) else None
-                rich.append(picture)
+                if kind_pos is not None and kind_pos[1] < len(values) and (values[kind_pos[1]] or "").isdigit():
+                    n = int(values[kind_pos[1]])
+                    if kind_pos[0] == "local":
+                        picture = rel_paths.get(rel_ids[n]) if n < len(rel_ids) else None
+                    else:
+                        picture = web_copies[n] if n < len(web_copies) else None
+                rich.append(picture if picture in names else None)
             # Cell value metadata (vm="1" is the first entry) -> rich value number
             meta = ET.fromstring(z.read("xl/metadata.xml"))
             types = [t.get("name") for t in meta.iter(_X_MAIN + "metadataType")]
@@ -1373,9 +1398,10 @@ def list_bundled_fonts():
 
 TEXT_ALIGNS = ("left", "center", "right")
 LAYER_KEYS = ("kind", "column", "size", "color", "bold", "italic", "underline", "align", "font", "x", "y", "w", "h",
-              "title_case", "shape", "fit")
+              "title_case", "shape", "fit", "border", "border_color")
 PHOTO_SHAPES = ("square", "rounded", "circle")
 PHOTO_FITS = ("cover", "contain")
+PHOTO_BORDERS = {"none": 0.0, "thin": 1.5, "thick": 4.0}  # line width in points
 # Each field is a text box: "x" is the box's centre (None = the page centre), "w" its width and "y" the
 # baseline, all in PDF points. Alignment places the text inside the box.
 DEFAULT_BOX_FRACTION = 0.7
@@ -1402,7 +1428,7 @@ def new_photo_layer(column):
     """A photo field: a box showing each row's picture. "x"/"y" are the box centre (x None = page
     centre), "w"/"h" its size, all in PDF points."""
     return {"kind": "photo", "column": column, "x": None, "y": None, "w": None, "h": None,
-            "shape": "rounded", "fit": "cover"}
+            "shape": "rounded", "fit": "cover", "border": "none", "border_color": "#FFFFFF"}
 
 
 def is_photo(layer):
@@ -1430,6 +1456,11 @@ def sanitize_layer(data):
             layer["shape"] = data["shape"]
         if data.get("fit") in PHOTO_FITS:
             layer["fit"] = data["fit"]
+        if data.get("border") in PHOTO_BORDERS:
+            layer["border"] = data["border"]
+        colour = data.get("border_color")
+        if isinstance(colour, str) and QColor(colour).isValid():
+            layer["border_color"] = QColor(colour).name().upper()
         try:
             for key in ("x", "y", "w", "h"):
                 layer[key] = None if data.get(key) is None else float(data[key])
@@ -1669,6 +1700,23 @@ def draw_photo_layer(can, layer, data, page_width, page_height):
     can.clipPath(clip, stroke=0, fill=0)
     can.drawImage(ImageReader(io.BytesIO(encoded)), x, y, width=dw, height=dh, mask="auto")
     can.restoreState()
+    width = PHOTO_BORDERS.get(layer.get("border"), 0.0)
+    if width:
+        inset = width / 2.0  # keep the line inside the photo's box
+        r, g, b = hex_to_rgb01(layer.get("border_color") or "#FFFFFF")
+        can.saveState()
+        can.setStrokeColorRGB(r, g, b)
+        can.setLineWidth(width)
+        edge = can.beginPath()
+        bw, bh = max(1.0, w - width), max(1.0, h - width)
+        if shape == "circle":
+            edge.ellipse(left + inset, bottom + inset, bw, bh)
+        elif shape == "rounded":
+            edge.roundRect(left + inset, bottom + inset, bw, bh, max(0.0, min(w, h) * 0.12 - inset))
+        else:
+            edge.rect(left + inset, bottom + inset, bw, bh)
+        can.drawPath(edge, stroke=1, fill=0)
+        can.restoreState()
 
 
 _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
@@ -2411,6 +2459,18 @@ class StylePopover(QWidget):
             photo_size.addSpacing(3)
         photo_size.addStretch(1)
         self._grid_row(grid, 6, "Size", photo_size, "photo")
+        border_row = QHBoxLayout()
+        border_row.setSpacing(8)
+        self.border_btns = self._segment(
+            (("none", None, "None", "No border"), ("thin", None, "Thin", "Thin border"), ("thick", None, "Thick", "Thick border")),
+            self._set_border)
+        border_row.addWidget(self.border_btns["_frame"])
+        self.border_swatch = ColorSwatch(custom=True)
+        self.border_swatch.setToolTip("Border colour…")
+        self.border_swatch.clicked.connect(self._pick_border_color)
+        border_row.addWidget(self.border_swatch)
+        border_row.addStretch(1)
+        self._grid_row(grid, 7, "Border", border_row, "photo")
 
         # The text box: centre X, baseline Y and width, for exact numbers (dragging works too)
         box_row = QHBoxLayout()
@@ -2434,7 +2494,7 @@ class StylePopover(QWidget):
         center.clicked.connect(lambda: self.app.center_layer(self.layer))
         box_row.addWidget(center)
         box_row.addStretch(1)
-        self._grid_row(grid, 7, "Box", box_row, "both")
+        self._grid_row(grid, 8, "Box", box_row, "both")
         outer.addLayout(grid)
 
         outer.addWidget(self._line())
@@ -2554,6 +2614,10 @@ class StylePopover(QWidget):
             self.align_btns.get(layer.get("align", "center"), self.align_btns["center"]).setChecked(True)
             self.shape_btns.get(layer.get("shape"), self.shape_btns["rounded"]).setChecked(True)
             self.fit_btns.get(layer.get("fit"), self.fit_btns["cover"]).setChecked(True)
+            self.border_btns.get(layer.get("border"), self.border_btns["none"]).setChecked(True)
+            self.border_swatch.color = QColor(layer.get("border_color") or "#FFFFFF")
+            self.border_swatch.setChecked(False)
+            self.border_swatch.update()
             self._sync_colour()
             self.sync_font()
             self.sync_position()
@@ -2690,6 +2754,46 @@ class StylePopover(QWidget):
             layer["h"] = layer["w"]  # a circle needs a square box
         self.app.on_layer_style_changed(layer)
         self.sync_position()
+
+    def _set_border(self, border):
+        layer = self.layer
+        if self._loading or layer is None or layer.get("border", "none") == border:
+            return
+        self.app.checkpoint()
+        layer["border"] = border
+        self.app.on_layer_style_changed(layer)
+
+    def _pick_border_color(self):
+        layer = self.layer
+        self.border_swatch.setChecked(False)
+        if layer is None:
+            return
+        original = layer.get("border_color") or "#FFFFFF"
+        before = self.app._snapshot()
+        dlg = QColorDialog(QColor(original), self.app)
+        dlg.setWindowTitle("Border colour")
+        dlg.setOption(QColorDialog.DontUseNativeDialog, True)
+
+        def live(colour):
+            if colour.isValid() and self.layer is layer:
+                layer["border_color"] = colour.name().upper()
+                if layer.get("border", "none") == "none":
+                    layer["border"] = "thin"  # picking a colour means you want to see it
+                self.app.on_layer_style_changed(layer)
+
+        dlg.currentColorChanged.connect(live)
+        before_border = layer.get("border", "none")
+        if dlg.exec() == QDialog.Accepted and dlg.selectedColor().isValid():
+            layer["border_color"] = dlg.selectedColor().name().upper()
+            if layer.get("border", "none") == "none":
+                layer["border"] = "thin"
+        else:
+            layer["border_color"], layer["border"] = original, before_border
+        if layer["border_color"].upper() != original.upper() or layer["border"] != before_border:
+            self.app.checkpoint(snapshot=before)
+        self.app.on_layer_style_changed(layer)
+        if self.layer is layer:
+            self.load(layer)
 
     def _set_fit(self, fit):
         layer = self.layer
@@ -2956,6 +3060,20 @@ class PreviewCanvas(QWidget):
             p.drawPixmap(QPointF(rect.center().x() - size / 2.0, rect.center().y() - size / 2.0),
                          icon_pixmap("user", "#8A8A93", size, 1.5))
         p.restore()
+        width = PHOTO_BORDERS.get(layer.get("border"), 0.0) * self.zoom
+        if width:
+            inner = rect.adjusted(width / 2.0, width / 2.0, -width / 2.0, -width / 2.0)
+            edge = QPainterPath()
+            if shape == "circle":
+                edge.addEllipse(inner)
+            elif shape == "rounded":
+                radius = max(0.0, min(rect.width(), rect.height()) * 0.12 - width / 2.0)
+                edge.addRoundedRect(inner, radius, radius)
+            else:
+                edge.addRect(inner)
+            p.setPen(QPen(QColor(layer.get("border_color") or "#FFFFFF"), width))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(edge)
 
     def sig_items(self):
         items = []
@@ -4899,7 +5017,10 @@ def main():
     except Exception:
         pass
 
-    sys.exit(app.exec())
+    code = app.exec()
+    if _RESTART_AFTER_QUIT:
+        restart_app()
+    sys.exit(code)
 
 
 if __name__ == "__main__":
