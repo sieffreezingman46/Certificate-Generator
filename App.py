@@ -1398,7 +1398,7 @@ def list_bundled_fonts():
 
 TEXT_ALIGNS = ("left", "center", "right")
 LAYER_KEYS = ("kind", "column", "size", "color", "bold", "italic", "underline", "align", "font", "x", "y", "w", "h",
-              "title_case", "shape", "fit", "border", "border_color")
+              "title_case", "shape", "fit", "border", "border_color", "rect_aspect")
 PHOTO_SHAPES = ("square", "rounded", "circle")
 PHOTO_FITS = ("cover", "contain")
 PHOTO_BORDERS = {"none": 0.0, "thin": 1.5, "thick": 4.0}  # line width in points
@@ -1462,8 +1462,9 @@ def sanitize_layer(data):
         if isinstance(colour, str) and QColor(colour).isValid():
             layer["border_color"] = QColor(colour).name().upper()
         try:
-            for key in ("x", "y", "w", "h"):
-                layer[key] = None if data.get(key) is None else float(data[key])
+            for key in ("x", "y", "w", "h", "rect_aspect"):
+                if data.get(key) is not None:
+                    layer[key] = float(data[key])
         except (TypeError, ValueError):
             pass
         return layer
@@ -2749,9 +2750,15 @@ class StylePopover(QWidget):
         if self._loading or layer is None or layer.get("shape") == shape:
             return
         self.app.checkpoint()
+        was_circle = layer.get("shape") == "circle"
         layer["shape"] = shape
-        if shape == "circle" and layer.get("w"):
-            layer["h"] = layer["w"]  # a circle needs a square box
+        w, h = layer.get("w"), layer.get("h")
+        if shape == "circle" and w and h:
+            layer["rect_aspect"] = h / w  # remembered, so leaving the circle restores the box's shape
+            layer["h"] = w                # a circle needs a square box
+        elif was_circle and w:
+            aspect = layer.pop("rect_aspect", None) or self.app.photo_aspect(layer) or 1.25
+            layer["h"] = round(w * aspect, 1)
         self.app.on_layer_style_changed(layer)
         self.sync_position()
 
@@ -4118,6 +4125,11 @@ class CertificateGeneratorApp(QMainWindow):
                 self._photo_cache.clear()
             self._photo_cache[key] = None if pm.isNull() else pm
         return self._photo_cache[key]
+
+    def photo_aspect(self, layer):
+        """Height / width of the photo field's picture in the current row, or None."""
+        pm = self.photo_for(layer, self.current_record())
+        return pm.height() / pm.width() if pm is not None and pm.width() else None
 
     def layer_summary(self, layer, record):
         """The muted line under a field's name: its value in this row, or whether a picture is there."""
